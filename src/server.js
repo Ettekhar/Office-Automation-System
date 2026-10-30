@@ -40,6 +40,21 @@ const __dirname = path.dirname(__filename);
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
 const DEFAULT_PORT = Number(process.env.PORT || 3000);
 
+// Cloudflare Workers cancel any work still pending when the Response is
+// returned unless it is registered with ctx.waitUntil(); the dashboard worker
+// exposes that hook as globalThis.__OFFICEOS_WAIT_UNTIL__ (see
+// cloudflare-worker/dashboard-worker.js). Every fire-and-forget Google Sheets
+// write-back MUST go through this, otherwise the isolate can freeze mid-write
+// and the sheet silently keeps its old value. In Node the hook is absent and
+// this is a no-op - the event loop keeps the promise alive on its own.
+function keepWorkerAlive(promise) {
+  const waitUntil = globalThis.__OFFICEOS_WAIT_UNTIL__;
+  if (typeof waitUntil === 'function') {
+    try { waitUntil(promise); } catch {}
+  }
+  return promise;
+}
+
 function overlayMonthStatus(rows, month, sites = null) {
   if (!month) return rows;
   const mLower = month.trim().toLowerCase();
@@ -1733,6 +1748,26 @@ const server = http.createServer(async (req, res) => {
         catch (e) { return err(500, e.message); }
       }
 
+      // ── SYNC (CHUNKED / RESUMABLE) ────────────────────────────
+      // POST /api/master/sync/chunk — one bounded phase per call. The client
+      // keeps the returned `state` and sends it back until `done:true`. This is
+      // the path that works on the Cloudflare Worker, where a single invocation
+      // may only make ~50 subrequests (the KV warm alone spends ~24), so the
+      // whole-sheet syncAll() above cannot complete in one request.
+      // See src/syncChunked.js for the phase schedule.
+      if (pathname === '/api/master/sync/chunk' && method === 'POST') {
+        const b = await body().catch(() => ({}));
+        try {
+          const { runSyncChunk, createSyncState } = await import('./syncChunked.js');
+          const state = b && b.state && typeof b.state === 'object'
+            ? b.state
+            : createSyncState({ dryRun: b && b.dryRun === true });
+          const result = await runSyncChunk(state, { dryRun: b && b.dryRun === true });
+          if (result && result.error) return err(502, result.error);
+          return ok(result);
+        } catch (e) { return err(500, e.message); }
+      }
+
       // ── USERS ──────────────────────────────────────────────────
       // GET /api/master/users
       if (pathname === '/api/master/users' && method === 'GET') {
@@ -1879,6 +1914,56 @@ const server = http.createServer(async (req, res) => {
         } catch (e) {
           return err(400, e.message);
         }
+      }
+
+      // POST /api/master/users/sync-from-sheet  (superadmin)
+      // Reconcile the user list against the Daily Review sheet's tab names:
+      // link a tab to an existing user, otherwise create one.
+      if (pathname === '/api/master/users/sync-from-sheet' && method === 'POST') {
+        const authUser = db.resolveAuthUser(req);
+        const b = await body().catch(() => ({}));
+        const reqRole = authUser ? authUser.role : actorFrom(req, b, reqUrl).role;
+        if (reqRole !== 'superadmin') return err(403, 'Superadmin access required');
+        try {
+          const { reconcileUsersFromDailyReviewTabs } = await import('./userSync.js');
+          const result = await reconcileUsersFromDailyReviewTabs({});
+          if (!result.ok) return err(502, result.error || 'Sheet tab read failed');
+          for (const c of result.created) {
+            db.appendAuditLog({
+              actor: authUser ? authUser.name : 'Superadmin', actorId: authUser ? authUser.id : null,
+              action: 'create', entity: 'user', entityId: c.id, label: c.name,
+              field: 'all', oldValue: null, newValue: `${c.name} (user)`,
+              source: 'Daily Review sheet', reason: 'Tab name synced from sheet',
+            });
+          }
+          return ok({ ...result, users: db.getUsers({ includeMerged: true }) });
+        } catch (e) { return err(500, e.message); }
+      }
+
+      // POST /api/master/users/repair-orphan-rows  (superadmin)
+      // One-off repair: Daily Review rows whose userId no longer resolves to a
+      // user are re-pointed at the canonical user their userName resolves to,
+      // and the duplicate row that creates is dropped. Dry-run unless
+      // { dryRun: false } is passed.
+      if (pathname === '/api/master/users/repair-orphan-rows' && method === 'POST') {
+        const authUser = db.resolveAuthUser(req);
+        const b = await body().catch(() => ({}));
+        const reqRole = authUser ? authUser.role : actorFrom(req, b, reqUrl).role;
+        if (reqRole !== 'superadmin') return err(403, 'Superadmin access required');
+        try {
+          const { repairOrphanDailyReviewOwners } = await import('./userSync.js');
+          const dryRun = b.dryRun !== false;
+          const result = repairOrphanDailyReviewOwners({ dryRun });
+          if (!dryRun && (result.repointed || result.dropped)) {
+            db.appendAuditLog({
+              actor: authUser ? authUser.name : 'Superadmin', actorId: authUser ? authUser.id : null,
+              action: 'repair', entity: 'daily-review', entityId: 'orphan-owners', label: 'Orphan daily-review owners',
+              field: 'userId', oldValue: null, newValue: `${result.repointed} re-pointed, ${result.dropped} duplicates dropped`,
+              source: 'User Management', reason: 'Orphan daily-review owner repair',
+            });
+          }
+          return ok(result);
+        } catch (e) { return err(500, e.message); }
       }
 
       // PUT /api/master/users/:id  (superadmin)
@@ -2068,8 +2153,8 @@ const server = http.createServer(async (req, res) => {
         try {
           const site = db.addSite(b);
           // Two-way sync: append to respected Google Sheet (CW or RM)
-          import('./sheets.js').then(({ appendNewSiteToSheet }) => {
-            appendNewSiteToSheet({
+          keepWorkerAlive(import('./sheets.js').then(({ appendNewSiteToSheet }) => {
+            return appendNewSiteToSheet({
               account: site.account,
               siteUrl: site.url,
               company: site.company,
@@ -2078,7 +2163,7 @@ const server = http.createServer(async (req, res) => {
               status: site.status,
               note: site.note,
             }).catch(err => console.warn('[sheet append new site error]:', err.message));
-          }).catch(() => {});
+          }).catch(() => {}));
 
           return ok({ site });
         } catch (e) {
@@ -2094,13 +2179,13 @@ const server = http.createServer(async (req, res) => {
           if (!assertFresh(before, b, res, 'site')) return;
           const site = db.toggleSiteStatus(id, b.status);
           // Two-way sync: update Column A in respected Google Sheet
-          import('./sheets.js').then(({ updateSiteStatusInSheet }) => {
-            updateSiteStatusInSheet({
+          keepWorkerAlive(import('./sheets.js').then(({ updateSiteStatusInSheet }) => {
+            return updateSiteStatusInSheet({
               account: site.account,
               siteUrl: site.url,
               status: site.status,
             }).catch(err => console.warn('[sheet update site status error]:', err.message));
-          }).catch(() => {});
+          }).catch(() => {}));
           if (before && before.status !== site.status) {
             const actor = actorFrom(req, b, reqUrl);
             db.appendAuditLog({
@@ -2183,23 +2268,23 @@ const server = http.createServer(async (req, res) => {
             }
           }
           if (b.status) {
-            import('./sheets.js').then(({ updateSiteStatusInSheet }) => {
-              updateSiteStatusInSheet({
+            keepWorkerAlive(import('./sheets.js').then(({ updateSiteStatusInSheet }) => {
+              return updateSiteStatusInSheet({
                 account: site.account,
                 siteUrl: site.url,
                 status: site.status,
               }).catch(err => console.warn('[sheet update site status error]:', err.message));
-            }).catch(() => {});
+            }).catch(() => {}));
           }
           if (b.latestMonthStatus) {
-            import('./sheets.js').then(({ syncSiteStatusToSheet }) => {
-              syncSiteStatusToSheet({
+            keepWorkerAlive(import('./sheets.js').then(({ syncSiteStatusToSheet }) => {
+              return syncSiteStatusToSheet({
                 account: site.account || 'CW',
                 siteUrl: site.url,
                 month: site.latestMonth || db.getActiveMonth(),
                 status: b.latestMonthStatus,
               }).catch(err => console.warn('[sheet-sync error]:', err.message));
-            }).catch(() => {});
+            }).catch(() => {}));
           }
           return ok({ site, userTabWriteBack });
         }
@@ -2515,7 +2600,7 @@ const server = http.createServer(async (req, res) => {
             });
 
             // Fire ONE batch call per user (only if not already reconciled recently)
-            import('./sheets.js').then(async ({ batchUpdateDailyReviewTab }) => {
+            keepWorkerAlive(import('./sheets.js').then(async ({ batchUpdateDailyReviewTab }) => {
               // Build active-user name set from DB
               const activeUsers = new Set(
                 (db.getUsers ? db.getUsers() : [])
@@ -2542,7 +2627,7 @@ const server = http.createServer(async (req, res) => {
                 await batchUpdateDailyReviewTab({ userName: uName, updates })
                   .catch(err => console.warn('[reconcile] ' + uName + ': ' + err.message));
               }
-            }).catch(() => {});
+            }).catch(() => {}));
           }
         }
 
@@ -2857,40 +2942,64 @@ const server = http.createServer(async (req, res) => {
             }
           }
 
-          // Bi-directional sync: write to BOTH the CW/RM Maintenance sheet AND the Daily Review sheet
+          // Bi-directional sync: write to BOTH the CW/RM Maintenance sheet AND the Daily Review sheet.
+          // AWAITED (not fire-and-forget) so the response carries the REAL outcome — the UI must be
+          // able to say "saved, but the Google Sheet write failed" instead of always claiming success.
+          let sheetSync = [];
           if (b.maintenanceStatus || b.maintenanceRaw || b.reportSentStatus || b.reportSentRaw || b.ga4 !== undefined) {
-            import('./sheets.js').then(({ syncSiteStatusToSheet, syncStatusToDailyReviewSheet }) => {
+            try {
+              const { syncSiteStatusToSheet, syncStatusToDailyReviewSheet } = await import('./sheets.js');
               const activeMonth = db.getActiveMonth();
+              const jobs = [];
               // 1. CW/RM Maintenance sheet — correct month column
               if (b.maintenanceStatus || b.maintenanceRaw) {
-                syncSiteStatusToSheet({
-                  account: updatedRow.company || 'CW',
-                  siteUrl: updatedRow.siteUrl,
-                  month: activeMonth,
-                  status: b.maintenanceRaw || b.maintenanceStatus,
-                }).catch(err => console.warn('[cw-rm-sync error]:', err.message));
+                jobs.push({
+                  target: `${updatedRow.company || 'CW'} Maintenance (${activeMonth})`,
+                  promise: syncSiteStatusToSheet({
+                    account: updatedRow.company || 'CW',
+                    siteUrl: updatedRow.siteUrl,
+                    month: activeMonth,
+                    status: b.maintenanceRaw || b.maintenanceStatus,
+                  }),
+                });
               }
               // 2. Daily Review sheet — user tab Maintenance + Report Sent + GA4 columns (ACTIVE USERS ONLY)
               if (updatedRow.userName) {
                 const u = (db.getUsers ? db.getUsers() : []).find(x => (x.name || '').toLowerCase() === (updatedRow.userName || '').toLowerCase() || x.id === updatedRow.userId);
                 if (!u || u.active !== false) {
-                  syncStatusToDailyReviewSheet({
-                    userName: updatedRow.userName,
-                    siteUrl: updatedRow.siteUrl,
-                    rowIndex: updatedRow.rowIndex,
-                    maintenanceStatus: b.maintenanceStatus,
-                    maintenanceRaw: b.maintenanceRaw,
-                    reportSentStatus: b.reportSentStatus,
-                    reportSentRaw: b.reportSentRaw,
-                    ga4: b.ga4,
-                  }).catch(err => console.warn('[daily-review-sync error]:', err.message));
+                  jobs.push({
+                    target: `Daily Review — ${updatedRow.userName} tab`,
+                    promise: syncStatusToDailyReviewSheet({
+                      userName: updatedRow.userName,
+                      siteUrl: updatedRow.siteUrl,
+                      rowIndex: updatedRow.rowIndex,
+                      maintenanceStatus: b.maintenanceStatus,
+                      maintenanceRaw: b.maintenanceRaw,
+                      reportSentStatus: b.reportSentStatus,
+                      reportSentRaw: b.reportSentRaw,
+                      ga4: b.ga4,
+                    }),
+                  });
                 } else {
                   console.log('[daily-review-sync] Skipping ' + updatedRow.userName + ' (inactive user)');
                 }
               }
-            }).catch(() => {});
+              // allSettled: one sheet failing must never hide the other's result.
+              const settled = await Promise.allSettled(jobs.map(j => j.promise));
+              sheetSync = settled.map((s, i) => {
+                const okResult = s.status === 'fulfilled' && !!(s.value && s.value.success !== false);
+                const error = s.status === 'rejected'
+                  ? (s.reason && s.reason.message ? s.reason.message : String(s.reason))
+                  : (s.value && s.value.error ? s.value.error : null);
+                if (!okResult) console.warn(`[sheet-writeback] ${jobs[i].target} failed: ${error}`);
+                return { target: jobs[i].target, ok: okResult, error };
+              });
+            } catch (e) {
+              sheetSync = [{ target: 'Google Sheets', ok: false, error: e.message }];
+              console.warn('[sheet-writeback] failed:', e.message);
+            }
           }
-          return ok({ row: updatedRow });
+          return ok({ row: updatedRow, sheetSync });
         }
         catch (e) { return err(404, e.message); }
       }
@@ -2922,24 +3031,31 @@ const server = http.createServer(async (req, res) => {
           b.updates.hidden = b.updates.hidden === true || b.updates.hidden === 'true' || b.updates.hidden === 1;
         }
         const rows = db.updateDailyReviewBatch(b.ids, b.updates || {});
-        // Bi-directional batch sync: CW/RM Maintenance sheet + Daily Review sheet per row
+        // Bi-directional batch sync: CW/RM Maintenance sheet + Daily Review sheet per row.
+        // AWAITED so the response reports any sheet that failed to write (see the single-row PUT).
+        let sheetSync = [];
         if (b.updates?.maintenanceStatus || b.updates?.maintenanceRaw || b.updates?.reportSentStatus || b.updates?.reportSentRaw || b.updates?.ga4 !== undefined) {
-          import('./sheets.js').then(async ({ syncSiteStatusToSheet, syncStatusToDailyReviewSheet }) => {
+          try {
+            const { syncSiteStatusToSheet, syncStatusToDailyReviewSheet } = await import('./sheets.js');
             const activeM = db.getActiveMonth();
             const activeUsersSet = new Set(
               (db.getUsers ? db.getUsers() : [])
                 .filter(u => u.active !== false)
                 .map(u => (u.name || '').toLowerCase())
             );
+            const jobs = [];
             for (const r of rows) {
               // 1. CW/RM Maintenance sheet month column
               if (b.updates?.maintenanceStatus || b.updates?.maintenanceRaw) {
-                await syncSiteStatusToSheet({
-                  account: r.company || 'CW',
-                  siteUrl: r.siteUrl,
-                  month: activeM,
-                  status: b.updates.maintenanceRaw || b.updates.maintenanceStatus,
-                }).catch(() => {});
+                jobs.push({
+                  target: `${r.company || 'CW'} Maintenance (${activeM}) · ${r.siteUrl}`,
+                  promise: syncSiteStatusToSheet({
+                    account: r.company || 'CW',
+                    siteUrl: r.siteUrl,
+                    month: activeM,
+                    status: b.updates.maintenanceRaw || b.updates.maintenanceStatus,
+                  }),
+                });
               }
               // 2. Daily Review sheet user tab (ACTIVE USERS ONLY)
               if (r.userName) {
@@ -2947,21 +3063,36 @@ const server = http.createServer(async (req, res) => {
                   console.log('[daily-review-sync] Skipping ' + r.userName + ' (inactive user)');
                   continue;
                 }
-                await syncStatusToDailyReviewSheet({
-                  userName: r.userName,
-                  siteUrl: r.siteUrl,
-                  rowIndex: r.rowIndex,
-                  maintenanceStatus: b.updates.maintenanceStatus,
-                  maintenanceRaw: b.updates.maintenanceRaw,
-                  reportSentStatus: b.updates.reportSentStatus,
-                  reportSentRaw: b.updates.reportSentRaw,
-                  ga4: b.updates.ga4,
-                }).catch(() => {});
+                jobs.push({
+                  target: `Daily Review — ${r.userName} tab · ${r.siteUrl}`,
+                  promise: syncStatusToDailyReviewSheet({
+                    userName: r.userName,
+                    siteUrl: r.siteUrl,
+                    rowIndex: r.rowIndex,
+                    maintenanceStatus: b.updates.maintenanceStatus,
+                    maintenanceRaw: b.updates.maintenanceRaw,
+                    reportSentStatus: b.updates.reportSentStatus,
+                    reportSentRaw: b.updates.reportSentRaw,
+                    ga4: b.updates.ga4,
+                  }),
+                });
               }
             }
-          }).catch(() => {});
+            const settled = await Promise.allSettled(jobs.map(j => j.promise));
+            sheetSync = settled.map((s, i) => {
+              const okResult = s.status === 'fulfilled' && !!(s.value && s.value.success !== false);
+              const error = s.status === 'rejected'
+                ? (s.reason && s.reason.message ? s.reason.message : String(s.reason))
+                : (s.value && s.value.error ? s.value.error : null);
+              if (!okResult) console.warn(`[sheet-writeback] ${jobs[i].target} failed: ${error}`);
+              return { target: jobs[i].target, ok: okResult, error };
+            });
+          } catch (e) {
+            sheetSync = [{ target: 'Google Sheets', ok: false, error: e.message }];
+            console.warn('[sheet-writeback] failed:', e.message);
+          }
         }
-        return ok({ rows, count: rows.length });
+        return ok({ rows, count: rows.length, sheetSync });
       }
 
       // ── TASKS ──────────────────────────────────────────────────
@@ -4409,6 +4540,60 @@ const server = http.createServer(async (req, res) => {
           let targetTab = reqTab || cred.tabName;
           let availableTabs = cred.detectedTabs || [];
 
+          // ── Keep the tab list live ─────────────────────────────────────
+          // detectedTabs used to be written only by the manual "Test
+          // connection" action (or after a FAILED read), so a tab added in
+          // Google Sheets stayed invisible here — and in the Tab dropdown —
+          // until something unrelated happened to refresh it. Re-read the
+          // titles on every fetch; the list is cached for 5 minutes and
+          // ?refresh=1 (the Refresh button) forces a real Google call.
+          const refreshRequested = reqUrl.searchParams.get('refresh') === '1';
+          let liveTabs = null;
+          try {
+            liveTabs = await withTimeout(
+              listTabTitles(cred.spreadsheetId, { force: refreshRequested }),
+              12000,
+              'Sheet tab list read',
+            );
+          } catch { liveTabs = null; }
+
+          const tabsChanged = Array.isArray(liveTabs) && liveTabs.length > 0
+            && JSON.stringify(liveTabs) !== JSON.stringify(cred.detectedTabs || []);
+          if (Array.isArray(liveTabs) && liveTabs.length) {
+            availableTabs = liveTabs;
+            if (tabsChanged) {
+              try {
+                db.updateSheetCredential(id, {
+                  detectedTabs: liveTabs,
+                  lastChecked: new Date().toISOString(),
+                  connectionStatus: 'ok',
+                  lastError: null,
+                });
+              } catch { /* credential may live only in custom-sheets */ }
+            }
+          }
+
+          // ── Daily Review: the tab names ARE the team ───────────────────
+          // Link/create a user for every Daily Review tab so a person working
+          // in the sheet is never missing from the dashboard. Scoped to this
+          // one spreadsheet — the CW/RM sheets' ~80 tabs are website URLs.
+          const isDailyReview = cred.key === 'DAILY_REVIEW' || cred.id === 'daily-review';
+          let userSyncResult = null;
+          if (isDailyReview && availableTabs.length && (tabsChanged || refreshRequested)) {
+            try {
+              const { reconcileUsersFromDailyReviewTabs } = await import('./userSync.js');
+              const r = await reconcileUsersFromDailyReviewTabs({ tabs: availableTabs });
+              userSyncResult = r;
+              if (r && r.ok && (r.created.length || r.aliased.length)) {
+                console.log(`[userSync] Daily Review tabs → created=${JSON.stringify(r.created)} aliased=${JSON.stringify(r.aliased)}`);
+              } else if (r && !r.ok) {
+                console.warn('[userSync] reconcile error:', r.error);
+              }
+            } catch (e) {
+              console.warn('[userSync] reconcile failed:', e.message);
+            }
+          }
+
           let allRows;
           try {
             allRows = await withTimeout(
@@ -4465,7 +4650,7 @@ const server = http.createServer(async (req, res) => {
           }
 
           if (allRows.length < headerRowNum) {
-            return ok({ rows: [], headers: [], total: 0, page: 1, limit, pages: 0, statusSummary: {}, canEdit, title: cred.title || cred.label, tabName: targetTab, tabs: availableTabs, spreadsheetId: cred.spreadsheetId });
+            return ok({ rows: [], headers: [], total: 0, page: 1, limit, pages: 0, statusSummary: {}, canEdit, title: cred.title || cred.label, tabName: targetTab, tabs: availableTabs, spreadsheetId: cred.spreadsheetId, userSync: userSyncResult });
           }
 
           const rawHeader = allRows[headerRowNum - 1] || [];
@@ -4637,6 +4822,7 @@ const server = http.createServer(async (req, res) => {
             spreadsheetId: cred.spreadsheetId,
             headerRowNum,
             category: cred.category,
+            userSync: userSyncResult,
           });
         } catch (e) {
           return err(502, `Failed to fetch sheet data: ${e.message}`);

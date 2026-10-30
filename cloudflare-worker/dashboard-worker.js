@@ -209,14 +209,17 @@ export default {
         return Response.redirect(new URL(dest, request.url).toString(), 302);
       }
 
-      // ---- full sync is local-only ------------------------------------------
+      // ---- full sync is chunked-only on a Worker ----------------------------
       // syncFromSheets imports all six spreadsheets: dozens of list/read calls
       // over 2-4 minutes. A Worker invocation is capped at 50 subrequests on
-      // the free plan, so the import dies around 5% and the browser waits on a
-      // stream that will never finish. Refuse it up front with a useful answer.
+      // the free plan, so doing it in ONE request dies around 5% and the browser
+      // waits on a stream that will never finish. Refuse this single-request
+      // form up front, and use the resumable POST /api/master/sync/chunk
+      // endpoint instead (one bounded phase per invocation; the browser drives
+      // it in a loop). The dashboard UI already does this automatically.
       if (url.pathname === '/api/master/sync' && request.method === 'POST') {
         return json({
-          error: 'Full Sync must run on the local server. A Cloudflare Worker invocation is capped at 50 subrequests, so the import stops around 5%. Open http://localhost:3000, then Sheet Manager -> Full Sync.',
+          error: 'This full-sync endpoint cannot run on a Cloudflare Worker (50-subrequest cap). Use the resumable chunked sync instead — POST /api/master/sync/chunk — which the dashboard UI calls automatically. The local server (http://localhost:3000) still supports this endpoint.',
           code: 'worker_sync_unsupported',
         }, 409);
       }

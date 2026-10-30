@@ -198,6 +198,15 @@ function toast(msg, type = 'info', duration = 3500) {
   setTimeout(() => el.remove(), duration);
 }
 
+// Render a "Google Sheet write failed" detail string from the server's sheetSync
+// result, so the toast can name exactly which sheet/tab rejected the write.
+function sheetSyncFailureText(failed) {
+  return (failed || [])
+    .map(s => `${s.target}${s.error ? ` — ${s.error}` : ''}`)
+    .join('; ')
+    .slice(0, 300);
+}
+
 // ─── Modal ────────────────────────────────────────────────────────────────────
 function openModal(title, bodyHtml, buttons = []) {
   $('modal-title').textContent = title;
@@ -1967,7 +1976,7 @@ function initChecklistTable(containerEl, isUserView = false, activeUserId = null
         containerEl.querySelectorAll('tr[data-id]').forEach(tr => {
           if (ids.includes(tr.dataset.id) && tr.dataset.updatedAt) expectedUpdatedAtMap[tr.dataset.id] = tr.dataset.updatedAt;
         });
-        await POST('/api/master/daily-review/batch', { ids, updates, expectedUpdatedAtMap });
+        const res = await POST('/api/master/daily-review/batch', { ids, updates, expectedUpdatedAtMap });
         ids.forEach(id => {
           const row = containerEl.querySelector(`tr[data-id="${id}"]`);
           if (row) {
@@ -1993,7 +2002,12 @@ function initChecklistTable(containerEl, isUserView = false, activeUserId = null
             }
           }
         });
-        toast(`⚡ Bulk updated ${ids.length} sites & synced to Google Sheets!`, 'success', 3500);
+        const failedWrites = (Array.isArray(res && res.sheetSync) ? res.sheetSync : []).filter(s => !s.ok);
+        if (failedWrites.length) {
+          toast(`⚠ Bulk updated ${ids.length} sites, but ${failedWrites.length} Google Sheet write(s) failed — ${sheetSyncFailureText(failedWrites)}`, 'error', 9000);
+        } else {
+          toast(`⚡ Bulk updated ${ids.length} sites & synced to Google Sheets!`, 'success', 3500);
+        }
         recalcStats();
         rowCheckboxes.forEach(cb => cb.checked = false);
         updateDock();
@@ -2680,14 +2694,19 @@ async function viewMySites(preloadedRows = null, targetUserOverride = null) {
       const rawKey = isMaint ? 'maintenanceRaw' : 'reportSentRaw';
       try {
         const tr = e.target.closest('tr');
-        await PUT(`/api/master/daily-review/${rowId}`, {
+        const res = await PUT(`/api/master/daily-review/${rowId}`, {
           [statusKey]: normMap[value] || value,
           [rawKey]: value,
           maintenanceStatus: isMaint ? (normMap[value] || value) : undefined,
           maintenanceRaw: isMaint ? value : undefined,
           expectedUpdatedAt: (rows.find(r => r.id === rowId) || {}).updatedAt || tr?.dataset?.updatedAt || undefined,
         });
-        if (isMaint) {
+        // The DB write just succeeded; the Google Sheet write is the step that can
+        // fail. Report the REAL result instead of always claiming "synced".
+        const failed = (Array.isArray(res && res.sheetSync) ? res.sheetSync : []).filter(s => !s.ok);
+        if (failed.length) {
+          toast(`⚠ Saved, but Google Sheet write failed — ${sheetSyncFailureText(failed)}`, 'error', 9000);
+        } else if (isMaint) {
           const sheetVal = (value === 'Completed' || value === 'completed') ? 'Updated & Backup' : value;
           toast(`⚡ Status saved & synced to Google Sheet (${sheetVal})`, 'success', 3000);
         } else {
@@ -9871,12 +9890,7 @@ async function viewSync() {
       <div class="card">
         <div class="card-header"><span class="card-title">🔄 Full Sync</span></div>
         <div class="card-body">
-          <p style="color:var(--text-muted);font-size:13px;margin-bottom:20px;line-height:1.7">
-            Imports from all 6 Google Sheets, <strong>merges relationships</strong> (sites ↔ users ↔ tasks ↔ domains),
-            and saves everything locally. Takes 2–4 minutes due to API rate limits.
-            Use <strong>Dry Run</strong> first: it computes the exact diff (added / changed / removed)
-            and <strong>writes nothing</strong> — the safety net before a real sync.
-          </p>
+          <p style="color:var(--text-muted);font-size:13px;margin-bottom:20px;line-height:1.7">Imports from all 6 Google Sheets, <strong>merges relationships</strong> (sites &harr; users &harr; tasks &harr; domains), and saves them to the database. Runs as <strong>resumable chunks</strong>, so it works on the local server and on the Cloudflare Worker (whose single-request limit used to stop it a few percent in). Takes 2&ndash;4 minutes due to API rate limits. Use <strong>Dry Run</strong> first: it computes the exact diff (added / changed / removed) and <strong>writes nothing</strong> &mdash; the safety net before a real sync.</p>
           <div id="sync-progress-wrap" class="hidden" style="margin-bottom:20px">
             <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--text-muted);margin-bottom:6px">
               <span id="sync-step-text">Starting…</span>
@@ -9894,108 +9908,125 @@ async function viewSync() {
       </div>
     </div>`;
 
+  // Full Sync runs as a RESUMABLE CHUNK LOOP rather than one long request.
+  //
+  // A Cloudflare Worker invocation may only make ~50 subrequests, and the KV
+  // warm alone spends ~24 of them, so a single full-sheet import always dies a
+  // few percent in and the browser is left on "Syncing...". Instead the client
+  // sends one bounded phase per request, the server hands back the accumulated
+  // job state, the client waits a beat, then sends the next phase. Nothing
+  // about the running job lives on the server between calls, so this works
+  // identically on the local server and on the Worker.
+  //
+  // The state (all imported rows so far) can grow to a couple of MB; it is
+  // carried in the request/response body, never in KV, so there is no
+  // eventual-consistency window and no lock to leak if the tab is closed.
   const runSync = async (dry) => {
     const realBtn = $('sync-btn'), dryBtn = $('sync-dry-btn');
     for (const b of [realBtn, dryBtn]) { b.disabled = true; }
-    dryBtn.textContent = dry ? '⏳ Dry run…' : '🔍 Dry Run (no writes)';
-    realBtn.textContent = dry ? '🔄 Start Full Sync' : '⏳ Syncing…';
+    dryBtn.textContent = dry ? 'Dry run...' : 'Dry Run (no writes)';
+    realBtn.textContent = dry ? 'Start Full Sync' : 'Syncing...';
     $('sync-progress-wrap').classList.remove('hidden');
     $('sync-result').classList.add('hidden');
     const bar = $('sync-pct-bar'), step = $('sync-step-text'), pct = $('sync-pct-text'), log = $('sync-log');
     log.innerHTML = '';
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const logLine = (text) => { const e = document.createElement('div'); e.textContent = text; log.appendChild(e); log.scrollTop = log.scrollHeight; };
+    const restoreButtons = (realLabel) => {
+      realBtn.disabled = false; dryBtn.disabled = false;
+      realBtn.textContent = realLabel; dryBtn.textContent = 'Dry Run (no writes)';
+    };
+
     try {
-      const url = '/api/master/sync' + (dry ? '?dryRun=1' : '');
-      const resp = await fetch(url, { method: 'POST', headers: { Accept: 'text/event-stream', 'Content-Type': 'application/json' }, body: '{}' });
-      // A refused or failed sync answers as JSON (e.g. the worker saying "run
-      // this locally"), not as an event stream — surface that message directly.
-      if (!(resp.headers.get('content-type') || '').includes('text/event-stream')) {
-        let detail = '';
-        try { detail = (await resp.json()).error || ''; } catch { /* not JSON */ }
-        throw new Error(detail || `Sync failed (HTTP ${resp.status})`);
-      }
-      const reader = resp.body.getReader(); const dec = new TextDecoder(); let buf = '';
-      let finished = false;   // a `done` frame arrived
-      let serverError = '';   // an `error` frame arrived
-      while (true) {
-        const { value, done } = await reader.read(); if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const lines = buf.split('\n'); buf = lines.pop();
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue;
-          try {
-            const msg = JSON.parse(line.slice(6));
-            if (msg.step) {
-              step.textContent = msg.step; pct.textContent = `${msg.pct}%`; bar.style.width = `${msg.pct}%`;
-              const e = document.createElement('div'); e.textContent = `${msg.pct}% — ${msg.step}`;
-              log.appendChild(e); log.scrollTop = log.scrollHeight;
-            }
-            if (msg.done) {
-              finished = true;
-              bar.style.width = '100%'; pct.textContent = '100%';
-              $('sync-result').classList.remove('hidden');
-              const c = msg.counts || {};
-              if (msg.dryRun) {
-                // Dry-run: render the would-change diff (nothing was written).
-                const diffRows = (msg.diff || []).map(d => `
-                  <tr>
-                    <td style="padding:6px 8px;text-align:left">${esc(d.collection)}</td>
-                    <td style="padding:6px 8px">${d.current}</td>
-                    <td style="padding:6px 8px">${d.wouldBe}</td>
-                    <td style="padding:6px 8px;color:var(--success, #10b981)">+${d.added}</td>
-                    <td style="padding:6px 8px">${d.updated}</td>
-                    <td style="padding:6px 8px;color:var(--danger, #f87171)">−${d.removed}</td>
-                  </tr>`).join('');
-                const conflictNote = msg.conflictsCount > 0
-                  ? `<p style="margin-top:10px;font-size:12px;color:#fbbf24">⚠ ${msg.conflictsCount} conflict(s) would be flagged (sheet vs DB disagree). See Change History → Sync Conflicts.</p>`
-                  : `<p style="margin-top:10px;font-size:12px;color:var(--text-muted, #94a3b8)">No sheet-vs-DB conflicts detected.</p>`;
-                $('sync-result').innerHTML = `
-                  <div style="background:rgba(251,191,36,.08);border:1px solid rgba(251,191,36,.3);border-radius:8px;padding:16px;font-size:13px;color:#fbbf24">
-                    🔍 DRY RUN complete in ${msg.elapsed}s — <strong>nothing was written</strong>
-                    <span style="color:var(--text-muted, #94a3b8);font-size:12px">(${c.sites || 0} sites · ${c.dailyReviewRows || 0} daily rows · ${c.tasks || 0} tasks · ${c.properties || 0} properties · ${c.devProjects || 0} dev projects)</span>
-                    <table style="width:100%;margin-top:12px;border-collapse:collapse;text-align:center;font-size:12px;color:var(--text, #e2e8f0)">
-                      <thead><tr style="color:var(--text-muted, #94a3b8)">
-                        <th style="padding:6px 8px;text-align:left">Collection</th>
-                        <th style="padding:6px 8px">Current</th>
-                        <th style="padding:6px 8px">Would be</th>
-                        <th style="padding:6px 8px">Added</th>
-                        <th style="padding:6px 8px">Changed</th>
-                        <th style="padding:6px 8px">Removed</th>
-                      </tr></thead>
-                      <tbody>${diffRows || '<tr><td colspan="6" style="padding:10px;color:var(--text-muted, #94a3b8)">No diff data</td></tr>'}</tbody>
-                    </table>
-                    ${conflictNote}
-                  </div>`;
-                realBtn.textContent = '🔄 Start Full Sync'; realBtn.disabled = false;
-                dryBtn.textContent = '🔍 Dry Run (no writes)'; dryBtn.disabled = false;
-              } else {
-                // Real sync: success summary.
-                $('sync-result').innerHTML = `
-                  <div style="background:rgba(16,185,129, 0.05);border:1px solid rgba(16,185,129, 0.15);border-radius:8px;padding:16px;color:var(--success);font-size:13px">
-                    ✅ Sync complete in ${msg.elapsed}s<br>
-                    <span style="color:var(--text-muted);font-size:12px">
-                      ${c.sites || 0} sites · ${c.dailyReviewRows || 0} daily rows · ${c.tasks || 0} tasks · ${c.properties || 0} properties · ${c.devProjects || 0} dev projects
-                    </span>
-                    ${msg.conflictsCount > 0 ? `<p style="margin-top:8px;font-size:12px;color:#fbbf24">⚠ ${msg.conflictsCount} sheet-vs-DB conflict(s) flagged — review in Change History → Sync Conflicts.</p>` : ''}
-                  </div>`;
-                realBtn.textContent = '🔄 Sync Again'; realBtn.disabled = false;
-                dryBtn.textContent = '🔍 Dry Run (no writes)'; dryBtn.disabled = false;
-                $('sync-status').classList.remove('hidden'); $('sync-status-text').textContent = 'Synced just now';
-              }
-            }
-            if (msg.error) serverError = msg.error;
-          } catch { }
+      let state = null;
+      let chunks = 0;
+      while (chunks < 40) {
+        chunks += 1;
+        const resp = await fetch('/api/master/sync/chunk', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ state, dryRun: dry }),
+        });
+        let msg = null;
+        try { msg = await resp.json(); } catch { /* non-JSON error body */ }
+        if (!resp.ok || !msg || msg.error) {
+          throw new Error((msg && msg.error) || `Sync chunk failed (HTTP ${resp.status})`);
+        }
+        state = msg.state || state;
+
+        const p = Math.max(0, Math.min(100, Number(msg.pct) || 0));
+        step.textContent = msg.step || 'Working...';
+        pct.textContent = `${p}%`; bar.style.width = `${p}%`;
+        logLine(`${p}% - ${msg.step || ''}`);
+
+        if (msg.done) {
+          bar.style.width = '100%'; pct.textContent = '100%';
+          $('sync-result').classList.remove('hidden');
+          const c = msg.counts || {};
+          if (msg.dryRun) {
+            // Dry-run: render the would-change diff (nothing was written).
+            const diffRows = (msg.diff || []).map(d => `
+              <tr>
+                <td style="padding:6px 8px;text-align:left">${esc(d.collection)}</td>
+                <td style="padding:6px 8px">${d.current}</td>
+                <td style="padding:6px 8px">${d.wouldBe}</td>
+                <td style="padding:6px 8px;color:var(--success, #10b981)">+${d.added}</td>
+                <td style="padding:6px 8px">${d.updated}</td>
+                <td style="padding:6px 8px;color:var(--danger, #f87171)">-${d.removed}</td>
+              </tr>`).join('');
+            const conflictNote = msg.conflictsCount > 0
+              ? `<p style="margin-top:10px;font-size:12px;color:#fbbf24">${msg.conflictsCount} conflict(s) would be flagged (sheet vs DB disagree). See Change History - Sync Conflicts.</p>`
+              : `<p style="margin-top:10px;font-size:12px;color:var(--text-muted, #94a3b8)">No sheet-vs-DB conflicts detected.</p>`;
+            $('sync-result').innerHTML = `
+              <div style="background:rgba(251,191,36,.08);border:1px solid rgba(251,191,36,.3);border-radius:8px;padding:16px;font-size:13px;color:#fbbf24">
+                DRY RUN complete in ${msg.elapsed}s - <strong>nothing was written</strong>
+                <span style="color:var(--text-muted, #94a3b8);font-size:12px">(${c.sites || 0} sites - ${c.dailyReviewRows || 0} daily rows - ${c.tasks || 0} tasks - ${c.properties || 0} properties - ${c.devProjects || 0} dev projects)</span>
+                <table style="width:100%;margin-top:12px;border-collapse:collapse;text-align:center;font-size:12px;color:var(--text, #e2e8f0)">
+                  <thead><tr style="color:var(--text-muted, #94a3b8)">
+                    <th style="padding:6px 8px;text-align:left">Collection</th>
+                    <th style="padding:6px 8px">Current</th>
+                    <th style="padding:6px 8px">Would be</th>
+                    <th style="padding:6px 8px">Added</th>
+                    <th style="padding:6px 8px">Changed</th>
+                    <th style="padding:6px 8px">Removed</th>
+                  </tr></thead>
+                  <tbody>${diffRows || '<tr><td colspan="6" style="padding:10px;color:var(--text-muted, #94a3b8)">No diff data</td></tr>'}</tbody>
+                </table>
+                ${conflictNote}
+              </div>`;
+            restoreButtons('Start Full Sync');
+            logLine('DRY-RUN complete - nothing was written');
+          } else {
+            // Real sync: success summary.
+            $('sync-result').innerHTML = `
+              <div style="background:rgba(16,185,129, 0.05);border:1px solid rgba(16,185,129, 0.15);border-radius:8px;padding:16px;color:var(--success);font-size:13px">
+                Sync complete in ${msg.elapsed}s<br>
+                <span style="color:var(--text-muted);font-size:12px">
+                  ${c.sites || 0} sites - ${c.dailyReviewRows || 0} daily rows - ${c.tasks || 0} tasks - ${c.properties || 0} properties - ${c.devProjects || 0} dev projects
+                </span>
+                ${msg.conflictsCount > 0 ? `<p style="margin-top:8px;font-size:12px;color:#fbbf24">${msg.conflictsCount} sheet-vs-DB conflict(s) flagged - review in Change History - Sync Conflicts.</p>` : ''}
+              </div>`;
+            restoreButtons('Sync Again');
+            const st = $('sync-status');
+            if (st) { st.classList.remove('hidden'); const stt = $('sync-status-text'); if (stt) stt.textContent = 'Synced just now'; }
+            logLine(`Sync complete in ${msg.elapsed}s`);
+          }
+          return;
+        }
+
+        // "Send a limited request ... then wait ... then send again."
+        const wait = Math.max(0, Math.min(5000, Number(msg.waitMs) || 700));
+        if (wait) {
+          step.textContent = `${msg.step || 'Working'} - next chunk in ${(wait / 1000).toFixed(1)}s...`;
+          await sleep(wait);
         }
       }
-      if (serverError) throw new Error(serverError);
-      // The server closed the stream without a `done` frame: it crashed, was
-      // killed mid-run (e.g. a Worker hitting its subrequest cap), or the
-      // connection dropped. Without this the UI stays on "Syncing…" forever.
-      if (!finished) throw new Error('The sync stopped before it finished — nothing after the last step was applied. If this is the Cloudflare worker URL, run Full Sync on the local server (a Worker invocation is capped at 50 subrequests).');
+      throw new Error('Sync did not finish after 40 chunks.');
     } catch (e) {
       $('sync-result').classList.remove('hidden');
       $('sync-result').innerHTML = `<div style="background:rgba(244,63,94,.1);border:1px solid rgba(244,63,94,.3);border-radius:8px;padding:16px;color:var(--danger)">${esc(e.message)}</div>`;
-      for (const b of [realBtn, dryBtn]) { b.disabled = false; }
-      realBtn.textContent = '🔄 Retry Sync'; dryBtn.textContent = '🔍 Dry Run (no writes)';
+      restoreButtons('Retry Sync');
       toast(e.message, 'error');
     }
   };
@@ -10987,10 +11018,13 @@ async function viewCustomSheet(sheetId) {
     loadAndRender();
   }
 
-  async function loadAndRender() {
+  async function loadAndRender({ refresh = false } = {}) {
     mainEl.innerHTML = '<div class="empty-state"><div class="loading-spinner"></div><p>Connecting to Google Sheets…</p></div>';
     const params = new URLSearchParams({ page: currentPage, limit: 120, search: currentSearch, role: S.role });
     if (selectedTab) params.set('tab', selectedTab);
+    // A manual Refresh must reach Google, not the 5-minute server cache, or a
+    // tab/row just added in the sheet stays invisible.
+    if (refresh) params.set('refresh', '1');
 
     let data;
     try {
@@ -11012,6 +11046,7 @@ async function viewCustomSheet(sheetId) {
 
     const {
       rows = [], total = 0, headers = [], pages = 1, canEdit = false, title = '', tabName = '', tabs = [], spreadsheetId = '',
+      userSync = null,
       statusColKeys = [], assigneeColKeys = [], urlColKeys = [], titleColKeys = [],
       primaryStatusKey = null, primaryAssigneeKey = null, primaryUrlKey = null, primaryTitleKey = null,
       monthColKeys = [], completedMonthKeys = [], emptyMonthKeys = [], latestMonthKey = null,
@@ -11021,6 +11056,21 @@ async function viewCustomSheet(sheetId) {
     if (!selectedTab) selectedTab = tabName;
     const activeTab = selectedTab || tabName;
     setPage(title || 'Smart Sheet', `Live Google Sheet · ${activeTab} (${total.toLocaleString()} rows)`);
+
+    // The server reconciles the Daily Review sheet's tab names into users as
+    // part of this fetch. Surface what changed and drop the 5-minute user list
+    // from the client cache so the switcher and pickers see the new teammates
+    // on this very render instead of minutes later.
+    if (userSync && userSync.ok && ((userSync.created || []).length || (userSync.aliased || []).length)) {
+      invalidateCache('/api/master/users');
+      GET('/api/master/users').then(u => { if (u && u.users) S.users = u.users; }).catch(() => { });
+      const bits = [];
+      if ((userSync.created || []).length) bits.push(`added ${userSync.created.map(c => c.name).join(', ')}`);
+      if ((userSync.aliased || []).length) bits.push(`linked ${userSync.aliased.map(a => `${a.from} → ${a.to}`).join(', ')}`);
+      toast(`Users synced from sheet — ${bits.join('; ')}`, 'success', 6000);
+    } else if (userSync && userSync.ok === false && userSync.error) {
+      console.warn('[userSync] sheet tab sync failed:', userSync.error);
+    }
 
     // Client-side filtering by Status or Assignee
     let filtered = [...rows];
@@ -11138,6 +11188,11 @@ async function viewCustomSheet(sheetId) {
               <a href="https://docs.google.com/spreadsheets/d/${esc(spreadsheetId)}/edit" target="_blank" rel="noreferrer" class="btn btn-ghost btn-sm" title="Open in Google Sheets" style="display:inline-flex;align-items:center;gap:5px">
                 ${getSvg('external', 12)} Google Sheets
               </a>
+              ${(sheetId === 'daily-review' && S.role === 'superadmin') ? `
+                <button id="cs-sync-users-btn" class="btn btn-ghost btn-sm" title="Create or link dashboard users from this sheet's tab names" style="display:inline-flex;align-items:center;gap:5px">
+                  ${getSvg('all-users', 12)} Sync users
+                </button>
+              ` : ''}
               ${S.role === 'superadmin' ? `
                 <button class="btn btn-ghost btn-sm" onclick="navigate('sheet-manager')" title="Manage sheet settings" style="display:inline-flex;align-items:center;gap:5px">
                   ${getSvg('settings', 12)} Manage
@@ -11501,8 +11556,25 @@ async function viewCustomSheet(sheetId) {
 
     // Refresh button
     $('cs-refresh-btn')?.addEventListener('click', () => {
-      loadAndRender();
-      toast('Refreshed data from Google Sheets', 'info');
+      loadAndRender({ refresh: true });
+      toast('Refreshed from Google Sheets (data + tab list)', 'info');
+    });
+
+    // Sync users from this sheet's tab names (Daily Review only)
+    $('cs-sync-users-btn')?.addEventListener('click', async () => {
+      try {
+        const r = await POST('/api/master/users/sync-from-sheet', {});
+        invalidateCache('/api/master/users');
+        const u = await GET('/api/master/users').catch(() => null);
+        if (u && u.users) S.users = u.users;
+        const bits = [];
+        if ((r.created || []).length) bits.push(`added ${r.created.map(c => c.name).join(', ')}`);
+        if ((r.aliased || []).length) bits.push(`linked ${r.aliased.map(a => `${a.from} → ${a.to}`).join(', ')}`);
+        toast(bits.length ? `Users synced from sheet — ${bits.join('; ')}` : 'Users already in sync with the sheet', bits.length ? 'success' : 'info', 6000);
+        loadAndRender();
+      } catch (e) {
+        toast(`User sync failed: ${e.message}`, 'error', 6000);
+      }
     });
 
     // Sort column headers

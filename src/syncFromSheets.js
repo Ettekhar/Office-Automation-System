@@ -122,7 +122,7 @@ function now() { return new Date().toISOString(); }
 // One ctx per syncAll() call. `dryRun` means: compute everything, persist
 // nothing (not even conflicts/audit). Conflicts found during a dry-run are
 // collected in ctx.conflicts and returned in the report instead of written.
-function makeCtx({ dryRun = false } = {}) {
+export function makeCtx({ dryRun = false } = {}) {
   return { dryRun: !!dryRun, conflicts: [], auditWritten: 0, dataQuality: null };
 }
 
@@ -184,7 +184,7 @@ function realConflict(sheetVal, dbVal) {
 }
 
 // ─── Step 1: Seed Users ───────────────────────────────────────────────────────
-function seedUsers(ctx = makeCtx()) {
+export function seedUsers(ctx = makeCtx()) {
   report('Seeding users…', 2);
 
   // Load existing users safely — filter out any malformed entries
@@ -209,7 +209,7 @@ function seedUsers(ctx = makeCtx()) {
 }
 
 // ─── Step 2: Import Sites from CW + RM Website Lists ─────────────────────────
-async function importSites(ctx = makeCtx()) {
+export async function importSites(ctx = makeCtx()) {
   report('Importing CW sites…', 5);
   const sites = [];
 
@@ -396,7 +396,7 @@ async function importSites(ctx = makeCtx()) {
 }
 
 // ─── Step 3: Merge Domain Expiry into Sites ───────────────────────────────────
-async function mergeDomains(sites, ctx = makeCtx()) {
+export async function mergeDomains(sites, ctx = makeCtx()) {
   report('Merging domain expiry…', 18);
   try {
     const rows = await getTabValues('Domain Expiration Sheet', RANGE, SHEET_IDS.MASTER_TRACKER);
@@ -470,7 +470,7 @@ export function shouldCarryForwardDailyRow(row, { seenKeys, siteIds, drRows }) {
   return Boolean(row.siteId && siteIds.has(row.siteId));
 }
 
-async function importDailyReview(sites, userMap, ctx = makeCtx()) {
+export async function importDailyReview(sites, userMap, ctx = makeCtx()) {
   report('Importing daily review…', 25);
   const drRows = [];
   // Current rows from the DB, matched by (siteId,userId) below so a full sync
@@ -697,7 +697,7 @@ async function importDailyReview(sites, userMap, ctx = makeCtx()) {
 }
 
 // ─── Step 5: Import Tasks from Distribution Sheet ─────────────────────────────
-async function importTasks(sites, userMap, ctx = makeCtx()) {
+export async function importTasks(sites, userMap, ctx = makeCtx()) {
   report('Importing tasks…', 52);
   const tasks = [];
   try {
@@ -804,7 +804,7 @@ const propKey = (name, url) => `${String(name || '').trim().toLowerCase()}|${cle
 const propUrlKey = (url) => cleanDomainUrl(url);
 const propNameKey = (name) => String(name || '').trim().toLowerCase();
 
-async function importProperties(userMap, ctx = makeCtx()) {
+export async function importProperties(userMap, ctx = makeCtx()) {
   report('Importing properties…', 62);
   const props = [];
   try {
@@ -910,7 +910,7 @@ async function importProperties(userMap, ctx = makeCtx()) {
 }
 
 // ─── Step 7: Import Dev Tracker ───────────────────────────────────────────────
-async function importDevProjects() {
+export async function importDevProjects() {
   report('Importing dev projects…', 74);
   let projects = [];
   try {
@@ -1100,7 +1100,7 @@ function stripForDiff(rec) {
   return out;
 }
 
-function diffCollection(name, oldArr, newArr) {
+export function diffCollection(name, oldArr, newArr) {
   const oldList = Array.isArray(oldArr) ? oldArr : (oldArr && typeof oldArr === 'object' ? Object.values(oldArr).flat() : []);
   const newList = Array.isArray(newArr) ? newArr : [];
   const oldIds = new Set(oldList.map(x => x && x.id).filter(Boolean));

@@ -368,10 +368,20 @@ export function readThrough(cacheKey, fetcher) {
   });
 }
 
-/** Returns an array of every tab title in the spreadsheet. */
-export async function listTabTitles(spreadsheetId = null) {
+/**
+ * Returns an array of every tab title in the spreadsheet.
+ *
+ * `force` drops the cached title list first so a tab that was just added or
+ * renamed in Google Sheets shows up on the very next fetch instead of waiting
+ * out the 5-minute TTL. Used by the sheet "Refresh" button and by the Daily
+ * Review user reconciliation, where a stale tab list is exactly what made a
+ * newly added teammate invisible.
+ */
+export async function listTabTitles(spreadsheetId = null, { force = false } = {}) {
   const targetId = spreadsheetId || config.spreadsheetId;
   const cacheKey = tabTitlesCacheKey(targetId);
+
+  if (force) cacheDelete(cacheKey);
 
   return readThrough(cacheKey, async () => {
     // Double-check cache (another request may have filled it while we waited)

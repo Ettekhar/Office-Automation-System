@@ -275,6 +275,41 @@ export async function handleGoogleCallback(req, res, reqUrl) {
       }
     }
 
+    if (!user) {
+      // Token-containment fallback — the same deterministic rule the sheet
+      // identity resolver uses (db.resolveUserByName). A Google display name
+      // that carries the person's name as a subset ("Md Sabbir Hossain" →
+      // "Sabbir", "Md. Ettekhar Rahman Taion" → "Taion") must LINK to the
+      // existing profile instead of spawning a second account that then shows
+      // up as a separate, unlinked identity in every dropdown.
+      //
+      // Candidates are unlinked active profiles only, and the most specific
+      // match (most name tokens) wins, so a stray shared token cannot win over
+      // a full name.
+      const gTokens = (name || '').toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 3);
+      if (gTokens.length) {
+        const candidates = db.getUsers().filter((u) => !u.googleSub && !u.mergedInto && u.active !== false);
+        let best = null;
+        let bestScore = -1;
+        for (const u of candidates) {
+          const uTokens = (u.name || '').toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 3);
+          if (!uTokens.length) continue;
+          const subset = uTokens.every((t) => gTokens.includes(t));   // profile name ⊂ Google name
+          const superset = gTokens.every((t) => uTokens.includes(t)); // Google name ⊂ profile name
+          if (!subset && !superset) continue;
+          const score = uTokens.length * 10 + (subset ? 1 : 0);
+          if (score > bestScore) { bestScore = score; best = u; }
+        }
+        if (best) {
+          console.log(`[auth] Token-matching Google account ${email} (${name}) to unlinked team member: ${best.name}`);
+          user = db.linkGoogleAccount(best.id, { googleSub: sub, googleEmail: email, googleName: name, googlePicture: picture });
+          if (!user.email) {
+            user = db.updateUser(user.id, { email });
+          }
+        }
+      }
+    }
+
 
     if (!user) {
       // First time this Google account signs in — auto-create with role 'user'.
