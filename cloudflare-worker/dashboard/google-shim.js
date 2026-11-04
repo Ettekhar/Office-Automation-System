@@ -77,8 +77,17 @@ export class JWT {
     return this.credentials;
   }
   async getRequestHeaders() {
-    const c = this.credentials || (this.credentials = await getAccessToken());
-    return { Authorization: `Bearer ${c.access_token}` };
+    // ALWAYS re-resolve through getAccessToken(), which re-mints the token once
+    // it is within 60s of expiry (google-auth-library refreshes here too).
+    //
+    // Returning a pinned `this.credentials` (as this used to) froze the token
+    // that authorize() fetched for the WHOLE isolate lifetime: after its 1-hour
+    // life the client kept sending an expired bearer token and every Sheets call
+    // failed with "401 ... invalid authentication credentials" until Cloudflare
+    // recycled the isolate — hours later. src/sheets.js caches the client
+    // (getSheetsClient) so nothing re-authorizes on its own.
+    this.credentials = await getAccessToken();
+    return { Authorization: `Bearer ${this.credentials.access_token}` };
   }
 }
 

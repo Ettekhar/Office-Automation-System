@@ -9943,15 +9943,32 @@ async function viewSync() {
       let chunks = 0;
       while (chunks < 40) {
         chunks += 1;
-        const resp = await fetch('/api/master/sync/chunk', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-          body: JSON.stringify({ state, dryRun: dry }),
-        });
-        let msg = null;
-        try { msg = await resp.json(); } catch { /* non-JSON error body */ }
-        if (!resp.ok || !msg || msg.error) {
-          throw new Error((msg && msg.error) || `Sync chunk failed (HTTP ${resp.status})`);
+
+        // Each phase is ONE bounded request. A Worker can fail a phase
+        // transiently (a cold isolate being recycled, or a brief Google 401
+        // before a fresh access token is minted) - that is a hiccup, not a
+        // wrong answer. Retry the SAME phase a few times before giving up:
+        // `state` is untouched by the failed attempt, so the retry resumes
+        // exactly where it stopped and no work is repeated twice.
+        let resp = null, msg = null, lastErr = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          msg = null; lastErr = null;
+          try {
+            resp = await fetch('/api/master/sync/chunk', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+              body: JSON.stringify({ state, dryRun: dry }),
+            });
+            try { msg = await resp.json(); } catch { /* non-JSON error body */ }
+          } catch (e) { lastErr = e; resp = null; }
+          const retryable = !resp || resp.status >= 500;
+          if (!retryable || attempt === 3) break;
+          logLine(`Chunk did not go through (${resp ? `HTTP ${resp.status}` : 'network error'}) - retrying ${attempt}/2...`);
+          await sleep(attempt * 1000);
+        }
+        if (!resp || !resp.ok || !msg || msg.error) {
+          throw new Error((msg && msg.error) || (lastErr && lastErr.message)
+            || `Sync chunk failed (HTTP ${resp ? resp.status : 'network error'})`);
         }
         state = msg.state || state;
 

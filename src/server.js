@@ -1757,6 +1757,8 @@ const server = http.createServer(async (req, res) => {
       // See src/syncChunked.js for the phase schedule.
       if (pathname === '/api/master/sync/chunk' && method === 'POST') {
         const b = await body().catch(() => ({}));
+        console.log('[sync/chunk] phase=', (b && b.state && b.state.phase) || '(new)',
+          'dryRun=', !!(b && b.dryRun === true), 'bytes=', req.headers['content-length'] || '?');
         try {
           const { runSyncChunk, createSyncState } = await import('./syncChunked.js');
           const state = b && b.state && typeof b.state === 'object'
@@ -1765,7 +1767,10 @@ const server = http.createServer(async (req, res) => {
           const result = await runSyncChunk(state, { dryRun: b && b.dryRun === true });
           if (result && result.error) return err(502, result.error);
           return ok(result);
-        } catch (e) { return err(500, e.message); }
+        } catch (e) {
+          console.error('[sync/chunk] phase failed:', e && (e.stack || e.message || e));
+          return err(500, e.message);
+        }
       }
 
       // ── USERS ──────────────────────────────────────────────────

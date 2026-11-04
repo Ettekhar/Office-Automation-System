@@ -201,6 +201,17 @@ export function seedUsers(ctx = makeCtx()) {
     return { id: uuid(), name: du.name, role: du.role, email: du.email, createdAt: now(), updatedAt: now() };
   });
 
+  // UNION, never rebuild. A user that exists in the DB but is not one of the
+  // built-ins — a teammate added in User Management, a Google sign-in, or a
+  // name synced from the Daily Review sheet tabs — MUST survive a full sync.
+  // Rebuilding the list from DEFAULT_USERS alone (as this used to) silently
+  // DELETED every such user on the next sync: the finalize step writes exactly
+  // the map returned here, so anything left out here is gone from the DB.
+  const defaultKeys = new Set(DEFAULT_USERS.map(d => d.name.toLowerCase()));
+  for (const u of existing) {
+    if (!defaultKeys.has(u.name.toLowerCase())) merged.push(u);
+  }
+
   // Dry-run never writes to the DB (the point is "report only, no writes").
   if (!ctx.dryRun) setUsers(merged);
   const userMap = {};
@@ -494,17 +505,50 @@ export async function importDailyReview(sites, userMap, ctx = makeCtx()) {
     const key = cleanDomainUrl(s.url);
     if (key && !existingSiteByUrl.has(key)) existingSiteByUrl.set(key, s);
   }
-  const users = DEFAULT_USERS.map(du => ({
-    ...du, ...(Object.values(userMap).find(u => u?.name?.toLowerCase() === du.name.toLowerCase()) || {}),
-  }));
+  // Which tabs to read. The Daily Review sheet is tab-per-person and the TAB
+  // NAMES are the source of truth, so prefer the LIVE tab list: a renamed or
+  // newly added teammate gets read, and a removed tab is never requested —
+  // asking for a name the sheet no longer has returns 400 and used to fail the
+  // whole daily phase. Falls back to the built-in names if the list is unreadable.
+  let tabPlans = [];
+  try {
+    const titles = await listTabTitles(SHEET_IDS.DAILY_REVIEW);
+    const claimed = new Set();   // user ids already covered by one of their tabs
+    for (const rawTitle of titles || []) {
+      const title = String(rawTitle || '').trim();
+      if (!title) continue;
+      const dbUser = userMap[title.toLowerCase()] || (resolveUserByName(title) || {}).user || null;
+      // One person == one tab. A shared "A/B" tab must NOT be read a second time
+      // for a user who already has their own tab (its rows would be imported
+      // twice), and the same title must never be read twice.
+      if (!dbUser || claimed.has(dbUser.id)) continue;
+      claimed.add(dbUser.id);
+      tabPlans.push({ tab: title, dbUser });
+    }
+  } catch (e) {
+    console.warn('[sync] daily-review tab list unavailable, using built-in names:', e.message);
+  }
+  if (!tabPlans.length) {
+    tabPlans = DEFAULT_USERS
+      .map(du => ({ tab: du.name, dbUser: userMap[du.name.toLowerCase()] }))
+      .filter(x => x.dbUser);
+  }
 
-  for (let i = 0; i < users.length; i++) {
-    const user = users[i];
-    const dbUser = userMap[user.name.toLowerCase()];
-    if (!dbUser) continue;
+  // Users whose tab was READ SUCCESSFULLY this run. Their tab is the source of
+  // truth for their row set: a (site,user) row the tab no longer lists is really
+  // gone and must not be resurrected by the carry-forward below. Before this,
+  // every historical row stuck forever (Roeich's tab held 17 rows but the app
+  // showed 37 — 20 rows created back in September that the sheet had dropped).
+  const readOkUserId = new Set();
+
+  for (let i = 0; i < tabPlans.length; i++) {
+    const { tab, dbUser } = tabPlans[i];
+    const user = dbUser;
 
     try {
-      const rows = await getTabValues(user.name, RANGE, SHEET_IDS.DAILY_REVIEW);
+      const rows = await getTabValues(tab, RANGE, SHEET_IDS.DAILY_REVIEW);
+      // The fetch returned without throwing, so the tab exists and was read.
+      readOkUserId.add(user.id);
       if (!rows || rows.length < 2) continue;
 
       const h = rows[0];
@@ -526,6 +570,10 @@ export async function importDailyReview(sites, userMap, ctx = makeCtx()) {
         console.warn(
           `[sync] "${user.name}" website column unresolved (${urlResolution.via}) — rows in this tab will be skipped, not guessed`
         );
+        // We could not read this tab's structure, so it is NOT authoritative
+        // this run: keep the user's existing rows via carry-forward rather than
+        // wiping them because of a header change.
+        readOkUserId.delete(user.id);
       }
       // Account/company column: the column carrying the "CW"/"RM" labels. Header
       // text is unreliable (Taion's is blank, Medul's says "Website", Asif has no
@@ -677,7 +725,7 @@ export async function importDailyReview(sites, userMap, ctx = makeCtx()) {
     } catch (e) {
       console.error(`[sync] daily-review ${user.name} failed:`, e.message);
     }
-    report(`Daily review: ${user.name}`, 25 + Math.round((i + 1) / users.length * 25));
+    report(`Daily review: ${user.name}`, 25 + Math.round((i + 1) / tabPlans.length * 25));
   }
 
   // Soft-delete policy for a PARTIAL sync: if a user tab failed or was skipped
@@ -688,9 +736,33 @@ export async function importDailyReview(sites, userMap, ctx = makeCtx()) {
   const seenKeys = new Set(drRows.map(r => `${r.siteId}::${r.userId}`));
   const siteIds = new Set(sites.map(s => s.id));
   for (const row of existingDrList) {
+    // If the owner's tab was read successfully this run, that tab is the whole
+    // truth for them: rows it no longer contains are dropped, not carried.
+    // Carry-forward still protects users whose tab was skipped, failed, or
+    // could not be parsed (renamed/removed tab, 429, unreadable headers).
+    if (row.userId && readOkUserId.has(row.userId)) continue;
     if (shouldCarryForwardDailyRow(row, { seenKeys, siteIds, drRows })) {
       drRows.push(row);
     }
+  }
+
+  // Keep site.assignedUsers aligned with the sheets. It is DB-owned and was only
+  // ever ADDED to, so a site that later moved out of someone's tab kept them
+  // assigned forever. That stale assignment is what db.getDailyReview({userId})
+  // backfills a row for, which is how Roeich's 17-row tab turned into 37 rows
+  // ("33" in the stats). Only users whose tab was read successfully this run are
+  // pruned; a user with no tab, or a tab we could not read, keeps their entries.
+  const sheetAssigned = new Map(); // siteId -> Set(userId) from this run's tabs
+  for (const r of drRows) {
+    if (!r.siteId || !readOkUserId.has(r.userId)) continue;
+    if (!sheetAssigned.has(r.siteId)) sheetAssigned.set(r.siteId, new Set());
+    sheetAssigned.get(r.siteId).add(r.userId);
+  }
+  for (const site of sites) {
+    if (!Array.isArray(site.assignedUsers) || !site.assignedUsers.length) continue;
+    const keep = sheetAssigned.get(site.id) || new Set();
+    const pruned = site.assignedUsers.filter(uid => !readOkUserId.has(uid) || keep.has(uid));
+    if (pruned.length !== site.assignedUsers.length) site.assignedUsers = pruned;
   }
 
   return drRows;
