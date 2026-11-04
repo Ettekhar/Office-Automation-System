@@ -1303,6 +1303,20 @@ export function dailyReviewReportSentCellValue({ reportSentRaw, reportSentStatus
 }
 
 /**
+ * True when a Sheets read failed because the TAB does not exist.
+ *
+ * Google answers 400 "Unable to parse range: 'Taion'!A1:ZZ500" when the tab has
+ * been renamed or removed — or when a member simply has no tab (Taion, Sabbir,
+ * Medul). That is not a write failure: the DB row is already saved and there is
+ * no cell to update, so the write-back skips it instead of surfacing
+ * "Google Sheet write failed". Real errors (403, 429, 5xx) keep throwing.
+ */
+function isMissingTabError(e) {
+  const msg = String((e && e.message) || e || '');
+  return /Unable to parse range/i.test(msg);
+}
+
+/**
  * batchUpdateDailyReviewTab()
  *
  * Efficiently writes multiple maintenance status updates to a single user tab
@@ -1345,6 +1359,10 @@ export async function batchUpdateDailyReviewTab({ userName, updates }) {
     );
     tabRows = res.data.values || [];
   } catch (e) {
+    if (isMissingTabError(e)) {
+      console.log(`[batch-sync] Skipping "${userName}" (no such tab in Daily Review sheet)`);
+      return { success: true, written: 0, skipped: true, reason: `no "${userName}" tab` };
+    }
     throw new Error(`[batch-sync] Could not read tab "${userName}": ${e.message}`);
   }
 
@@ -1493,6 +1511,10 @@ export async function syncStatusToDailyReviewSheet({
     );
     tabRows = res.data.values || [];
   } catch (e) {
+    if (isMissingTabError(e)) {
+      console.log(`[daily-review-sync] Skipping "${tabName}" (no such tab in Daily Review sheet)`);
+      return { success: true, skipped: true, reason: `no "${tabName}" tab` };
+    }
     throw new Error(`[daily-review-sync] Could not read tab "${tabName}": ${e.message}`);
   }
 
