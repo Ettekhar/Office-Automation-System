@@ -399,11 +399,57 @@ export async function importSites(ctx = makeCtx()) {
   // Dedupe by stable id — a legacy DB record re-added for one account must not
   // appear twice even if the same URL shows up in the other account's sheet.
   const seenIds = new Set();
-  return sites.filter(s => {
+  const unique = sites.filter(s => {
     if (seenIds.has(s.id)) return false;
     seenIds.add(s.id);
     return true;
   });
+
+  // Then collapse the "moved account, old row left behind" case: the same site
+  // sits in BOTH Website Lists, the old list marks it Deactive and the new one
+  // Active. Keeping both records split the truth — Daily Review rows pointed at
+  // the dead record (so the UI hid the site) while the live record had no
+  // assignees. Measured live 2026-11-09: theguildhotel.com and grangerhotel.com.
+  // Merge ONLY when exactly one of the two is Active: two active rows mean two
+  // real engagements and are left alone.
+  const isActiveRow = (s) => !String(s.status || '').toLowerCase().includes('deactiv');
+  const drRaw = dbRead('daily-review');
+  const drList = Array.isArray(drRaw) ? drRaw : Object.values(drRaw || {}).flat();
+  const refWeight = (s) => (Array.isArray(s.assignedUsers) ? s.assignedUsers.length : 0)
+    + drList.filter(r => r.siteId === s.id).length;
+  const byUrl = new Map();
+  const deduped = [];
+  for (const s of unique) {
+    const key = cleanDomainUrl(s.url);
+    const prior = key ? byUrl.get(key) : null;
+    if (!prior) {
+      if (key) byUrl.set(key, s);
+      deduped.push(s);
+      continue;
+    }
+    if (isActiveRow(prior) === isActiveRow(s)) {
+      // Both live or both dead — keep them as separate records.
+      deduped.push(s);
+      continue;
+    }
+    // Keep the record the existing data points at (assignments + Daily Review
+    // rows), so nothing has to be re-pointed. The live row decides the status
+    // and the account: that is the site's current home.
+    const survivor = refWeight(s) > refWeight(prior) ? s : prior;
+    const liveRow = isActiveRow(s) ? s : prior;
+    survivor.assignedUsers = [...new Set([
+      ...(Array.isArray(prior.assignedUsers) ? prior.assignedUsers : []),
+      ...(Array.isArray(s.assignedUsers) ? s.assignedUsers : []),
+    ])];
+    survivor.status = 'Active';
+    if (liveRow.account) survivor.account = liveRow.account;
+    if (survivor === s) {
+      const idx = deduped.indexOf(prior);
+      if (idx !== -1) deduped[idx] = survivor;
+      byUrl.set(key, survivor);
+    }
+  }
+  return deduped;
 }
 
 // ─── Step 3: Merge Domain Expiry into Sites ───────────────────────────────────
