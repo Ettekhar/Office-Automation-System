@@ -41,9 +41,53 @@ export async function getClickUpFreshStatus(taskId) {
   const task = await response.json();
   return {
     status: task.status?.status || '',
+    statusType: task.status?.type || '',
+    listId: task.list?.id || '',
     name: task.name || '',
     id: task.id || taskId,
   };
+}
+
+/**
+ * ClickUp rate-limits per token (about 100 calls a minute). A 429 in the
+ * middle of a batch send used to abort the close AFTER the completion comment
+ * had already been posted — leaving the task open with a message on it, which
+ * looks exactly like "it commented but never closed". Retry those instead.
+ * A 429 means the request was refused, so retrying cannot double-post.
+ */
+async function fetchWithRateLimitRetry(url, options = {}, { attempts = 3 } = {}) {
+  let res = null;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    res = await fetch(url, options);
+    if (res.status !== 429 || attempt === attempts) return res;
+    const retryAfter = Number(res.headers.get('retry-after')) || 0;
+    await new Promise((r) => setTimeout(r, retryAfter > 0 ? retryAfter * 1000 : attempt * 1500));
+  }
+  return res;
+}
+
+/** The name each list gives its closed-type status. Hard-coding "Closed" fails
+ *  on any list whose closed column is named something else — read it instead. */
+const listStatusCache = new Map();
+async function resolveClosedStatusName(token, listId) {
+  if (!listId) return 'Closed';
+  if (listStatusCache.has(listId)) return listStatusCache.get(listId);
+  let name = 'Closed';
+  try {
+    const res = await fetch(`https://api.clickup.com/api/v2/list/${encodeURIComponent(listId)}`, {
+      headers: { Authorization: token, 'Content-Type': 'application/json' },
+    });
+    if (res.ok) {
+      const body = await res.json();
+      const statuses = Array.isArray(body.statuses) ? body.statuses : [];
+      const closed = statuses.find((s) => String(s.type || '').toLowerCase() === 'closed');
+      if (closed && closed.status) name = closed.status;
+    }
+  } catch {
+    // Fall through to the historical default.
+  }
+  listStatusCache.set(listId, name);
+  return name;
 }
 
 export async function getClickUpTask(taskUrl) {
@@ -708,6 +752,8 @@ export async function getClickUpTaskPreview({
               id: task.id,
               name: task.name || '',
               status: task.status?.status || '',
+              statusType: task.status?.type || '',
+              listId: task.list?.id || '',
               url: task.url || timeTrackUrl,
               updatedAt: task.date_updated ? new Date(Number(task.date_updated)).toISOString() : '',
               assignees: (task.assignees || []).map((p) => p.username || p.email || '').filter(Boolean),
@@ -734,7 +780,19 @@ export async function getClickUpTaskPreview({
   }
 
   const currentStatus = liveTask?.status || (taskId ? (taskError ? 'lookup-error' : 'unknown') : 'none');
+  const currentStatusType = String(liveTask?.statusType || '').toLowerCase();
   const isClosed = (liveTask?.status || '').toLowerCase() === 'closed';
+
+  // THE HARD RULE: a task is only ever closed (and only ever commented on) when
+  // it is CURRENTLY "in progress". "to do", "Open", "on hold", "client review"
+  // and friends are never touched. The preview must reflect that truth — it
+  // used to advertise "to do -> Closed" for every task, which promised a close
+  // the close-out path would refuse to make.
+  const isInProgress =
+    String(liveTask?.status || '').trim().toLowerCase() === 'in progress' &&
+    currentStatusType !== 'open' &&
+    currentStatusType !== 'closed';
+  const willClose = Boolean(taskId) && isInProgress && !isClosed && !taskError;
 
   let ready = Boolean(taskId);
   let statusBadge = 'ready';
@@ -747,17 +805,21 @@ export async function getClickUpTaskPreview({
   } else if (isClosed) {
     statusBadge = 'already_closed';
     statusMessage = `Task #${taskId} is already marked Closed in ClickUp`;
+    ready = false;
   } else if (taskError) {
     // Show as warning — the preview still works for the comment content
     statusBadge = 'warning';
     statusMessage = `Task #${taskId} found (${taskError}). Comment preview still generated.`;
     ready = true; // Still allow sync button — task URL is valid
-  } else if (liveTask) {
-    statusBadge = 'ready';
-    statusMessage = `Task #${taskId} is currently "${currentStatus}". Ready to close & notify.`;
+  } else if (!isInProgress) {
+    statusBadge = 'not_in_progress';
+    statusMessage =
+      `Task #${taskId} is "${currentStatus}" — it will be LEFT ALONE. ` +
+      `Only tasks currently "in progress" are closed and notified.`;
+    ready = false;
   } else {
     statusBadge = 'ready';
-    statusMessage = `Task #${taskId} detected. Ready to close & notify.`;
+    statusMessage = `Task #${taskId} is currently "in progress". Ready to close & notify.`;
   }
 
   return {
@@ -767,7 +829,9 @@ export async function getClickUpTaskPreview({
     taskId: taskId || null,
     timeTrackUrl: timeTrackUrl || null,
     currentStatus,
-    targetStatus: 'Closed',
+    currentStatusType,
+    willClose,
+    targetStatus: willClose ? 'Closed' : currentStatus,
     liveTask,
     taskError,
     hasToken,
@@ -794,7 +858,7 @@ export async function completeClickUpMaintenanceTask({
   const token = String(process.env.CLICKUP_API_TOKEN || '').trim();
   const taskId = taskIdFromUrl(timeTrackUrl);
   if (!taskId) {
-    return { skipped: true, reason: 'No valid ClickUp task ID found in time track URL' };
+    return { skipped: true, closed: false, reason: 'No valid ClickUp task ID found in time track URL' };
   }
 
   // AM resolution is ROSTER-FIRST for the real message: the sheet name is
@@ -819,6 +883,7 @@ export async function completeClickUpMaintenanceTask({
     console.log(`  Would post comment: "${commentText}"`);
     return {
       dryRun: true,
+      closed: false,
       reason,
       taskId,
       status: 'Closed',
@@ -835,11 +900,23 @@ export async function completeClickUpMaintenanceTask({
   // task is returned as skipped WITHOUT posting a comment or writing any
   // status. This is what prevents the duplicate-comment failure of clicking
   // the sync button on a task that had already been closed.
+  //
+  // Belt and braces: the name must be "in progress" AND the status type must
+  // not be a to-do ("open") or done ("closed") column. A list that renames its
+  // first column "in progress" can therefore still never be auto-closed.
   const current = await getClickUpFreshStatus(taskId);
-  if (String(current.status).trim().toLowerCase() !== 'in progress') {
-    console.log(`[ClickUp SKIP] task ${taskId} is "${current.status || 'unknown'}" — not in progress, not touched`);
+  const currentType = String(current.statusType || '').toLowerCase();
+  const inProgress =
+    String(current.status).trim().toLowerCase() === 'in progress' &&
+    currentType !== 'open' &&
+    currentType !== 'closed';
+  if (!inProgress) {
+    console.log(
+      `[ClickUp SKIP] task ${taskId} is "${current.status || 'unknown'}" (type ${currentType || '?'}) — not in progress, not touched`
+    );
     return {
       skipped: true,
+      closed: false,
       reason: `Task is "${current.status || 'unknown'}" — only "in progress" tasks are auto-closed`,
       taskId,
       currentStatus: current.status || '',
@@ -890,7 +967,7 @@ export async function completeClickUpMaintenanceTask({
     // 3. Post notification comment using the rich-text `comment` blocks array.
     // Per clickup-comment-with-mention.md: `comment_text` with "@userId" strings
     // does NOT create real mention tags — only the root-level `comment` array does.
-    const commentRes = await fetch(`https://api.clickup.com/api/v2/task/${encodeURIComponent(taskId)}/comment`, {
+    const commentRes = await fetchWithRateLimitRetry(`https://api.clickup.com/api/v2/task/${encodeURIComponent(taskId)}/comment`, {
       method: 'POST',
       headers: { Authorization: token, 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -908,19 +985,62 @@ export async function completeClickUpMaintenanceTask({
     console.log(`[ClickUp RE-RUN SAFE] task ${taskId} already has this month's completion comment (${commentId}) — skipping duplicate POST, closing only`);
   }
 
-  // 4. Change status to "Closed"
-  const statusRes = await fetch(`https://api.clickup.com/api/v2/task/${encodeURIComponent(taskId)}`, {
+  // 4. LAST-LINE RE-CHECK — the comment POST above is a network round trip, so
+  //    the task could have been moved out of "in progress" while it was in
+  //    flight. Read the status one final time and refuse to close if it is no
+  //    longer "in progress". Nothing is written in that case.
+  const beforeClose = await getClickUpFreshStatus(taskId);
+  const beforeType = String(beforeClose.statusType || '').toLowerCase();
+  const stillInProgress =
+    String(beforeClose.status).trim().toLowerCase() === 'in progress' &&
+    beforeType !== 'open' &&
+    beforeType !== 'closed';
+  if (!stillInProgress) {
+    console.log(
+      `[ClickUp SKIP CLOSE] task ${taskId} moved to "${beforeClose.status}" while the comment posted — left open on purpose`
+    );
+    return {
+      skipped: true,
+      closed: false,
+      reason: `Task moved to "${beforeClose.status}" while the comment posted — left open (only "in progress" is auto-closed)`,
+      taskId,
+      currentStatus: beforeClose.status || '',
+      commentId,
+      alreadyCommented,
+    };
+  }
+
+  // 5. Change status to the list's own closed status, then VERIFY it landed.
+  //    A silent failure here is what leaves a task "commented but still open",
+  //    so a failure now names the task, the status tried, and what happened.
+  const closedStatusName = await resolveClosedStatusName(token, current.listId);
+  const statusRes = await fetchWithRateLimitRetry(`https://api.clickup.com/api/v2/task/${encodeURIComponent(taskId)}`, {
     method: 'PUT',
     headers: { Authorization: token, 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      status: 'Closed',
+      status: closedStatusName,
     }),
   });
   if (!statusRes.ok) {
     const errText = await statusRes.text().catch(() => '');
-    throw new Error(`ClickUp update status to Closed failed (HTTP ${statusRes.status}): ${errText}`);
+    throw new Error(
+      `ClickUp close FAILED (HTTP ${statusRes.status}) trying status "${closedStatusName}" - ` +
+        `the comment is posted but the task is still open. ${errText}`
+    );
   }
   const taskData = await statusRes.json();
+  let statusAfter = taskData.status?.status || '';
+  if (!statusAfter) {
+    // A 200 with no task body would otherwise let us report a close we never
+    // confirmed. Read the live task instead of trusting an empty body.
+    statusAfter = (await getClickUpFreshStatus(taskId)).status || '';
+  }
+  if (statusAfter.trim().toLowerCase() !== String(closedStatusName).trim().toLowerCase()) {
+    throw new Error(
+      `ClickUp did not close task ${taskId}: status is "${statusAfter || 'unknown'}" after the update (asked for "${closedStatusName}"). ` +
+        `The completion comment is posted, the task is still open.`
+    );
+  }
 
   // Invalidate read cache for this task
   cache.delete(taskId);
@@ -928,8 +1048,10 @@ export async function completeClickUpMaintenanceTask({
 
   return {
     success: true,
+    closed: true,
     taskId,
-    status: taskData.status?.status || 'Closed',
+    status: statusAfter || closedStatusName,
+    statusAfter: statusAfter || closedStatusName,
     commentId,
     alreadyCommented,
     commentText,

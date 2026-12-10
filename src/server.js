@@ -24,6 +24,8 @@ import { invalidateCache, getCacheStatus, peekStale, tabValuesCacheKey } from '.
 import { syncAssignmentToUserTabs } from './assignmentWriteBack.js';
 import { findMonthlyHistoryEntry, findExactMonthlyHistoryEntry, shouldWriteReconciledStatus, maintenanceStatusRank } from './maintenanceStatus.js';
 import * as db from './db.js';
+import { claimReportSend, confirmReportSend, releaseReportSend, listSentReports } from './sendGuard.js';
+import * as mailerShared from './mailerShared.js';
 
 // Hydrate process.env from database (data/mailer-credentials.json or KV)
 try {
@@ -167,10 +169,73 @@ function sendJson(res, statusCode, data) {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, Accept, X-OfficeOS-Role, X-OfficeOS-User, X-OfficeOS-User-Id',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, Accept, X-OfficeOS-Role, X-OfficeOS-User, X-OfficeOS-User-Id, X-Operator, X-Viewer',
   });
   res.end(JSON.stringify(data));
 }
+
+/**
+ * Who is driving this browser? The dashboard has no login, so the name is a
+ * self-declared label kept in localStorage and sent as `X-Operator` on every
+ * request by the client. It only exists so the shared activity feed can say
+ * "Toufiq is sending …" instead of "Someone is sending …".
+ */
+function operatorOf(req) {
+  try {
+    const raw = String(req.headers['x-operator'] || '');
+    return mailerShared.cleanOperator(raw ? decodeURIComponent(raw) : '');
+  } catch {
+    return 'Someone';
+  }
+}
+
+/** Map a sendSingleEmail() result onto the shared per-site state. */
+function sharedSendState(result) {
+  if (!result) return 'failed';
+  if (result.skipped) return 'skipped';
+  if (result.dryRun) return 'dryrun';
+  if (result.success === false) return 'failed';
+  return 'sent';
+}
+
+/**
+ * Shared-state writes are a convenience, never a precondition for a send.
+ * A disk hiccup here must not turn a delivered email into a 500.
+ */
+function sharedSend(payload) {
+  try {
+    mailerShared.recordSend(payload);
+  } catch (err) {
+    console.warn('[mailer-shared] send record failed:', err.message);
+  }
+}
+
+/**
+ * Routes that change something. A reviewer link (?view=1) is not a security
+ * boundary — anyone can drop the header — but it must stop the accidental
+ * click that emails a real client from the operator's machine.
+ */
+const VIEWER_BLOCKED_ROUTES = new Set([
+  '/api/send-single',
+  '/api/send-batch',
+  '/api/clickup/sync-task',
+  '/api/clickup/closeout',
+  '/api/generate-all',
+  // NOTE: /api/mailer/previews is deliberately absent. The colleague on the
+  // viewer link is allowed to work on an email — subject, recipients, body —
+  // and save it, which publishes the edit to the shared store under their own
+  // name. The only things this link must never do are send mail and touch
+  // ClickUp, so the send and task routes stay blocked below.
+  //
+  // /api/mailer/previews/clear is blocked: it discards every preview for the
+  // month, which is destructive and must stay with the operator.
+  '/api/mailer/previews/clear',
+  '/api/mailer/status',
+  '/api/mailer/reset',
+  // /api/mailer/month is blocked: the reporting month is the operator's call,
+  // and every browser has to stay on the same sheet column as them.
+  '/api/mailer/month',
+]);
 
 /**
  * Resolve the acting user for audit logging. Trust order:
@@ -251,7 +316,12 @@ function serveStatic(res, filePath) {
       }
       return;
     }
-    res.writeHead(200, { 'Content-Type': contentType });
+    // No version string sits in these URLs (/app.js, /dashboard.css). With no
+    // caching headers at all a browser is free to keep serving its own copy, so
+    // a fixed dashboard could look like a missing feature until a hard reload.
+    // `no-cache` means "revalidate", never "do not store" — the file is read
+    // again on every load and the operator always runs the current build.
+    res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-cache' });
     res.end(content);
   });
 }
@@ -300,6 +370,57 @@ async function assistantSchemaText(config) {
   }
 }
 
+/**
+ * Pull the quick-tunnel URL out of cloudflared's output.
+ *
+ * cloudflared also mentions the API host it talks to — e.g.
+ * `failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel"` —
+ * whenever a tunnel cannot be created. A naive `https://x.trycloudflare.com`
+ * match grabbed that error URL, so a FAILED restart was recorded as a live
+ * tunnel and the dashboard advertised an unreachable link (the watchdog then
+ * treated that host as healthy because it answers 405, and never recovered).
+ * Prefer the boxed banner, and never accept the API host.
+ */
+function extractTunnelUrl(text) {
+  const s = String(text || '');
+  // Preferred: the banner cloudflared prints once the tunnel is ready.
+  const boxed = s.match(/\|\s*(https:\/\/[a-z0-9-]+\.trycloudflare\.com)\s*\|/i);
+  if (boxed) return boxed[1];
+  const all = s.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com(?![\w/-])/gi) || [];
+  return all.find((u) => !/\/\/api\./i.test(u)) || null;
+}
+
+/** Proves a URL is *our* tunnel and not some other host that merely answers. */
+const TUNNEL_SERVICE = 'maintenance-mailer';
+
+async function verifyTunnelUrl(url) {
+  if (!url) return false;
+  try {
+    const res = await fetch(`${url}/api/tunnel/health`, {
+      headers: { 'User-Agent': 'MaintenanceMailer-Tunnel' },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return false;
+    const data = await res.json().catch(() => null);
+    return Boolean(data && data.ok === true && data.service === TUNNEL_SERVICE);
+  } catch {
+    return false;
+  }
+}
+
+/** Any HTTP answer (even 4xx) means this machine has working DNS + internet. */
+async function internetReachable() {
+  try {
+    const res = await fetch('https://api.trycloudflare.com', {
+      method: 'HEAD',
+      signal: AbortSignal.timeout(5000),
+    });
+    return res.status > 0;
+  } catch {
+    return false;
+  }
+}
+
 async function startCloudflareTunnel(port = DEFAULT_PORT) {
   if (global._tunnelUrl) return global._tunnelUrl;
   const isWorkerEnv = typeof fs.createWriteStream !== 'function' || typeof process?.versions?.node === 'undefined';
@@ -344,19 +465,39 @@ async function startCloudflareTunnel(port = DEFAULT_PORT) {
   global._tunnelProc = proc;
   global._tunnelUrl = null;
 
+  // cloudflared's own output used to be discarded, which is why a dropped
+  // connection was invisible for 13 hours: the process stayed alive, said
+  // nothing the server could see, and the hostname silently stopped resolving.
+  // Keep a bounded log so the next failure is diagnosable.
+  const cfLogPath = path.join(cfDir, 'cloudflared.log');
+  try {
+    if (fs.existsSync(cfLogPath) && fs.statSync(cfLogPath).size > 5 * 1024 * 1024) {
+      fs.renameSync(cfLogPath, `${cfLogPath}.1`);
+    }
+    global._tunnelLog = fs.createWriteStream(cfLogPath, { flags: 'a' });
+  } catch {
+    global._tunnelLog = null;
+  }
+  const logTunnel = (prefix) => (chunk) => {
+    try { global._tunnelLog?.write(`${new Date().toISOString()} ${prefix} ${chunk}`); } catch {}
+  };
+  proc.stdout.on('data', logTunnel('[out]'));
+  proc.stderr.on('data', logTunnel('[err]'));
+
   const urlFound = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('Tunnel URL not found within 30s')), 30000);
+    let buffer = '';
     const onData = (data) => {
-      const text = data.toString();
-      const match = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
-      if (match) {
+      buffer = (buffer + data.toString()).slice(-65536);
+      const found = extractTunnelUrl(buffer);
+      if (found) {
         clearTimeout(timer);
         proc.stdout.off('data', onData);
         proc.stderr.off('data', onData);
         // CRITICAL: Continuously drain stdout and stderr so cloudflared never blocks on full pipe buffer
         proc.stdout.resume();
         proc.stderr.resume();
-        resolve(match[0]);
+        resolve(found);
       }
     };
     proc.stdout.on('data', onData);
@@ -365,13 +506,18 @@ async function startCloudflareTunnel(port = DEFAULT_PORT) {
     proc.on('exit', (code) => { clearTimeout(timer); reject(new Error(`cloudflared exited with code ${code}`)); });
   });
 
-  // Wait for Cloudflare edge DNS to propagate so users never hit NXDOMAIN
-  for (let i = 0; i < 15; i++) {
-    try {
-      const ping = await fetch(urlFound, { method: 'HEAD', signal: AbortSignal.timeout(2000) });
-      if (ping.status < 500) break;
-    } catch {}
+  // Wait for the edge to serve us, then PROVE the URL is ours. Previously this
+  // only waited for DNS and then trusted whatever string was parsed, which is
+  // how "https://api.trycloudflare.com" ended up advertised as the live tunnel.
+  let verified = false;
+  for (let i = 0; i < 20; i++) {
+    if (await verifyTunnelUrl(urlFound)) { verified = true; break; }
     await new Promise((r) => setTimeout(r, 1000));
+  }
+  if (!verified) {
+    console.warn(`[tunnel] ${urlFound} never answered as our tunnel — discarding it`);
+    try { proc.kill(); } catch {}
+    return null;
   }
 
   global._tunnelUrl = urlFound;
@@ -421,6 +567,99 @@ async function startCloudflareTunnel(port = DEFAULT_PORT) {
   return urlFound;
 }
 
+/**
+ * Tunnel watchdog.
+ *
+ * A Cloudflare quick tunnel can lose its edge connection while the cloudflared
+ * process stays alive. The URL then stops resolving (NXDOMAIN) with no exit
+ * event, which is exactly the silent death this site hit for ~13 hours. Every
+ * minute we request the public URL through Cloudflare itself; three consecutive
+ * failures recreate the tunnel. The URL changes when that happens — unavoidable
+ * with quick tunnels — but the dashboard is reachable again instead of dead.
+ */
+async function restartCloudflareTunnel(port = DEFAULT_PORT) {
+  console.warn('[tunnel] Recreating the quick tunnel...');
+  try { global._tunnelProc?.kill(); } catch {}
+  global._tunnelProc = null;
+  global._tunnelUrl = null;
+  try {
+    const url = await startCloudflareTunnel(port);
+    if (!url) {
+      console.warn('[tunnel] Recreate did not produce a working URL — will retry in 60s');
+      return null;
+    }
+    console.log(`[tunnel] New public URL: ${url}`);
+    return url;
+  } catch (err) {
+    console.warn('[tunnel] Restart failed:', err.message);
+    return null;
+  }
+}
+
+function startTunnelWatchdog(port = DEFAULT_PORT) {
+  if (global._tunnelWatchdog) return;
+  const FAIL_LIMIT = 3;
+  let failures = 0;
+  let busy = false;
+
+  /** Requires a 2xx AND our service marker: a foreign host answering 404/405 is a failure. */
+  const healthCheck = async () => {
+    try {
+      const res = await fetch(`${global._tunnelUrl}/api/tunnel/health`, {
+        method: 'GET',
+        signal: AbortSignal.timeout(12_000),
+        headers: { 'User-Agent': 'MaintenanceMailer-Watchdog' },
+      });
+      if (!res.ok) return false;
+      const data = await res.json().catch(() => null);
+      return Boolean(data && data.ok === true && data.service === TUNNEL_SERVICE);
+    } catch {
+      return false;
+    }
+  };
+
+  const check = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      // A previous recreation may have failed (no internet, Cloudflare hiccup).
+      // Without this the watchdog would sit idle forever with no URL to check.
+      if (!global._tunnelUrl) {
+        if (!(await internetReachable())) return;
+        console.warn('[tunnel] No live URL — recreating the quick tunnel...');
+        await restartCloudflareTunnel(port);
+        return;
+      }
+
+      if (await healthCheck()) {
+        if (failures) console.log('[tunnel] Health check recovered');
+        failures = 0;
+        return;
+      }
+
+      failures += 1;
+      console.warn(`[tunnel] Health check failed (${failures}/${FAIL_LIMIT})`);
+      if (failures < FAIL_LIMIT) return;
+      failures = 0;
+
+      // The 2026-11-11 outage looked exactly like this: the local network dropped,
+      // every probe failed, the tunnel was recreated, and the recreation failed on
+      // DNS — leaving a dead URL. If the internet is down, restarting cannot help.
+      if (!(await internetReachable())) {
+        console.warn('[tunnel] Not restarting: this machine has no internet right now');
+        return;
+      }
+      await restartCloudflareTunnel(port);
+    } finally {
+      busy = false;
+    }
+  };
+
+  global._tunnelWatchdog = setInterval(check, 60_000);
+  if (global._tunnelWatchdog.unref) global._tunnelWatchdog.unref();
+  console.log('[tunnel] Watchdog started (60s health check)');
+}
+
 const server = http.createServer(async (req, res) => {
   const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = reqUrl.pathname;
@@ -431,7 +670,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, Accept',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, Accept, X-Operator, X-Viewer',
     });
     res.end();
     return;
@@ -458,6 +697,20 @@ const server = http.createServer(async (req, res) => {
         res.end();
         return;
       }
+    }
+
+    // ── Read-only reviewer guard (?view=1 / X-Viewer: 1) ──────────────────
+    // The reviewer link is deliberately password-free, so this is a guard-rail
+    // against an accidental click on "Send", not a security boundary. Every
+    // mutating send route refuses when the flag is present.
+    const isViewer = String(req.headers['x-viewer'] || '') === '1'
+      || reqUrl.searchParams.get('viewer') === '1';
+    if (isViewer && method !== 'GET' && VIEWER_BLOCKED_ROUTES.has(pathname)) {
+      sendJson(res, 403, {
+        error: 'This is a read-only reviewer link — sending and changing data are disabled.',
+        code: 'read_only_viewer',
+      });
+      return;
     }
 
     // ── Setup Wizard API Routes (public — no auth needed) ──────────────────
@@ -910,6 +1163,10 @@ const server = http.createServer(async (req, res) => {
 
         try {
           const urlFound = await startCloudflareTunnel(DEFAULT_PORT);
+          if (!urlFound) {
+            sendJson(res, 502, { error: 'The quick tunnel could not be created — check this machine\'s internet connection and try again.' });
+            return;
+          }
           sendJson(res, 200, { ok: true, url: urlFound });
         } catch (e) {
           console.error('[tunnel] Failed to start:', e.message);
@@ -999,13 +1256,25 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      if (pathname === '/api/tunnel/health' && method === 'GET') {
+        // Marker endpoint: the server uses it to prove a quick-tunnel URL really
+        // points at this dashboard before advertising it or trusting it.
+        sendJson(res, 200, {
+          ok: true,
+          service: TUNNEL_SERVICE,
+          tunnel: global._tunnelUrl || null,
+          at: new Date().toISOString(),
+        });
+        return;
+      }
+
       if (pathname === '/api/tunnel/status' && method === 'GET') {
         let activeUrl = global._tunnelUrl || null;
         let lastUpdated = null;
         if (!activeUrl) {
           try {
             const stored = db.dbRead('active-tunnel');
-            if (stored && stored.active && stored.url) {
+            if (stored && stored.active && stored.url && !/\/\/api\./i.test(stored.url)) {
               const ageMs = Date.now() - new Date(stored.updatedAt).getTime();
               // Valid if updated within last 1 hour
               if (ageMs < 60 * 60 * 1000) {
@@ -1171,12 +1440,117 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // ── Shared live view ──────────────────────────────────────────────────
+    // A colleague opening the same link gets the operator's preview list,
+    // per-site send status and a live activity feed. Metadata is small and
+    // polled once on load; HTML is fetched per site so the payload stays light.
+    if (pathname === '/api/mailer/state' && method === 'GET') {
+      sendJson(res, 200, mailerShared.getState());
+      return;
+    }
+
+    // ── SMTP credential health (CW / RM) ──
+    // One call that verifies both sender logins, so a bad App Password is a
+    // clear, up-front result instead of a wall of per-site send failures.
+    if (pathname === '/api/mailer/health' && method === 'GET') {
+      const { verifyAllAccounts } = await import('./mailer.js');
+      const force = reqUrl.searchParams.get('force') === '1';
+      const accounts = await verifyAllAccounts({ force });
+      const ok = Object.values(accounts).every((a) => a.ok);
+      sendJson(res, 200, { ok, accounts });
+      return;
+    }
+
+    if (pathname === '/api/mailer/preview' && method === 'GET') {
+      const preview = mailerShared.getPreview(
+        reqUrl.searchParams.get('month'),
+        reqUrl.searchParams.get('websiteUrl'),
+      );
+      if (!preview) {
+        sendJson(res, 404, { error: 'No shared preview for that site yet.' });
+        return;
+      }
+      sendJson(res, 200, preview);
+      return;
+    }
+
+    if (pathname === '/api/mailer/previews' && method === 'POST') {
+      const body = await parseBody(req).catch(() => ({}));
+      const by = operatorOf(req);
+      if (body.preview) {
+        const out = mailerShared.publishPreview({ month: body.month, preview: body.preview, by });
+        sendJson(res, 200, { ok: true, ...out });
+        return;
+      }
+      const out = mailerShared.publishPreviews({ month: body.month, previews: body.previews, by });
+      sendJson(res, 200, { ok: true, ...out });
+      return;
+    }
+
+    // Drop a month's shared previews, so "Full refresh" really does discard the
+    // custom edits for every browser instead of only this one. Sent status is
+    // preserved — this throws away report content, not the record of sends.
+    if (pathname === '/api/mailer/previews/clear' && method === 'POST') {
+      const body = await parseBody(req).catch(() => ({}));
+      const out = mailerShared.clearPreviews({ month: body.month || null, by: operatorOf(req) });
+      sendJson(res, 200, { ok: true, ...out });
+      return;
+    }
+
+    // The reporting month is shared: the operator picks it, the colleague on
+    // the viewer link follows, and both look at the same sheet column.
+    if (pathname === '/api/mailer/month' && method === 'POST') {
+      const body = await parseBody(req).catch(() => ({}));
+      const out = mailerShared.setActiveMonth({ month: body.month, by: operatorOf(req) });
+      sendJson(res, 200, out);
+      return;
+    }
+
+    // Clears one site's shared status so a retry is visible to everyone.
+    if (pathname === '/api/mailer/status' && method === 'POST') {
+      const body = await parseBody(req).catch(() => ({}));
+      const ok = mailerShared.clearStatus({ month: body.month, websiteUrl: body.websiteUrl });
+      sendJson(res, 200, { ok });
+      return;
+    }
+
+    // Start a fresh shared run: clear statuses + activity (previews survive
+    // unless keepPreviews is explicitly false).
+    if (pathname === '/api/mailer/reset' && method === 'POST') {
+      const body = await parseBody(req).catch(() => ({}));
+      mailerShared.resetShared({ month: body.month || null, keepPreviews: body.keepPreviews !== false });
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    // Server-Sent Events feed. The response stays open on purpose; the handler
+    // returns immediately and cleanup happens on the socket's 'close'.
+    if (pathname === '/api/mailer/events' && method === 'GET') {
+      mailerShared.addClient(res, {
+        name: reqUrl.searchParams.get('name'),
+        viewer: reqUrl.searchParams.get('viewer') === '1',
+      });
+      return;
+    }
+
     // API Route: Generate all previews
     if (pathname === '/api/generate-all' && method === 'POST') {
       const body = await parseBody(req).catch(() => ({}));
       const month = body.month || reqUrl.searchParams.get('month') || null;
       const account = body.account || reqUrl.searchParams.get('account') || 'all';
       const data = await generateAllPreviews(month, account);
+      // The previews are already built server-side, so publish them here: the
+      // reviewer sees the same set without re-running Sheets, and a regenerate
+      // is visible to both browsers the moment it finishes.
+      try {
+        mailerShared.publishPreviews({
+          month: data?.selectedMonth?.name || month,
+          previews: data?.previews || [],
+          by: operatorOf(req),
+        });
+      } catch (err) {
+        console.warn('[mailer-shared] preview publish failed:', err.message);
+      }
       sendJson(res, 200, data);
       return;
     }
@@ -1302,12 +1676,92 @@ const server = http.createServer(async (req, res) => {
         dryRun = false,
       } = body;
 
-      const result = await completeClickUpMaintenanceTask({
-        timeTrackUrl: timeTrackUrl || body.clickupTimeTrackUrl,
-        websiteUrl: websiteUrl || 'website',
-        accountManager: accountManager || body.am,
-        monthName: monthName || month,
-        dryRun: Boolean(dryRun),
+      // Same never-twice latch as the email path, on its own channel: pressing
+      // "Send All to ClickUp" (or its Selected twin) twice, or in two tabs, can
+      // no longer leave a second comment on the task.
+      const cuMonth = monthName || month;
+      const cuSite = websiteUrl || body.clickupTimeTrackUrl;
+      const cuBy = operatorOf(req);
+      const cuAccount = body.account || 'CW';
+      let cuClaim = { ok: true, key: null };
+      if (!Boolean(dryRun)) {
+        cuClaim = claimReportSend({
+          channel: 'clickup',
+          account: body.account || 'CW',
+          websiteUrl: websiteUrl || body.clickupTimeTrackUrl,
+          monthName: cuMonth,
+        });
+        if (!cuClaim.ok) {
+          console.warn(
+            `[send-guard] Refused duplicate ClickUp sync for ${websiteUrl || body.clickupTimeTrackUrl} (${cuMonth}): ${cuClaim.reason}`
+          );
+          sharedSend({
+            month: cuMonth,
+            websiteUrl: cuSite,
+            state: 'skipped',
+            by: cuBy,
+            account: cuAccount,
+            detail: cuClaim.reason,
+            channel: 'clickup',
+          });
+          sendJson(res, 200, {
+            success: false,
+            skipped: true,
+            duplicate: true,
+            reason: cuClaim.reason,
+            result: { skipped: true, reason: cuClaim.reason },
+          });
+          return;
+        }
+      }
+
+      sharedSend({
+        month: cuMonth,
+        websiteUrl: cuSite,
+        state: 'sending',
+        by: cuBy,
+        account: cuAccount,
+        channel: 'clickup',
+      });
+
+      let result;
+      try {
+        result = await completeClickUpMaintenanceTask({
+          timeTrackUrl: timeTrackUrl || body.clickupTimeTrackUrl,
+          websiteUrl: websiteUrl || 'website',
+          accountManager: accountManager || body.am,
+          monthName: cuMonth,
+          dryRun: Boolean(dryRun),
+        });
+      } catch (err) {
+        sharedSend({
+          month: cuMonth,
+          websiteUrl: cuSite,
+          state: 'failed',
+          by: cuBy,
+          account: cuAccount,
+          detail: err.message,
+          channel: 'clickup',
+        });
+        releaseReportSend(cuClaim.key);
+        throw err;
+      }
+
+      confirmReportSend(cuClaim.key, {
+        channel: 'clickup',
+        account: body.account || 'CW',
+        websiteUrl: websiteUrl || body.clickupTimeTrackUrl,
+        month: cuMonth,
+      });
+
+      sharedSend({
+        month: cuMonth,
+        websiteUrl: cuSite,
+        state: Boolean(dryRun) ? 'dryrun' : 'sent',
+        by: cuBy,
+        account: cuAccount,
+        detail: 'ClickUp sync',
+        channel: 'clickup',
       });
 
       sendJson(res, 200, { success: true, result });
@@ -1333,18 +1787,66 @@ const server = http.createServer(async (req, res) => {
     // API Route: Send single email
     if (pathname === '/api/send-single' && method === 'POST') {
       const body = await parseBody(req);
-      const result = await sendSingleEmail({
-        to: body.to,
-        subject: body.subject,
-        html: body.html,
-        dryRun: Boolean(body.dryRun),
-        accountKey: body.account || body.accountKey || 'CW',
-        websiteUrl: body.websiteUrl,
-        timeTrackUrl: body.timeTrackUrl || body.clickupTimeTrackUrl,
-        accountManager: body.accountManager || body.am,
-        monthName: body.month || body.monthName,
-        syncClickUp: body.syncClickUp !== false,
+      const by = operatorOf(req);
+      const sharedMonth = body.month || body.monthName || null;
+      const sharedAccount = body.account || body.accountKey || 'CW';
+      // The preview modal names the site outright; the batch path historically
+      // sent only to/subject/html. Recover both from the subject the preview
+      // itself generated — "Website Maintenance Report for <site> (<Month>)" —
+      // so the shared board keys the per-site badge for either caller.
+      const subjectText = String(body.subject || '');
+      const siteKey =
+        body.websiteUrl
+        || (subjectText.match(/Website Maintenance Report for ([^\s(]+)/i) || [])[1]
+        || null;
+      const monthKey =
+        sharedMonth
+        || (subjectText.match(/\(([^)]+)\)\s*$/) || [])[1]
+        || null;
+
+      sharedSend({
+        month: monthKey,
+        websiteUrl: siteKey,
+        state: 'sending',
+        by,
+        account: sharedAccount,
       });
+
+      let result;
+      try {
+        result = await sendSingleEmail({
+          to: body.to,
+          subject: body.subject,
+          html: body.html,
+          dryRun: Boolean(body.dryRun),
+          accountKey: body.account || body.accountKey || 'CW',
+          websiteUrl: body.websiteUrl,
+          timeTrackUrl: body.timeTrackUrl || body.clickupTimeTrackUrl,
+          accountManager: body.accountManager || body.am,
+          monthName: body.month || body.monthName,
+          syncClickUp: body.syncClickUp !== false,
+        });
+      } catch (err) {
+        sharedSend({
+          month: sharedMonth,
+          websiteUrl: body.websiteUrl,
+          state: 'failed',
+          by,
+          account: sharedAccount,
+          detail: err.message,
+        });
+        throw err;
+      }
+
+      sharedSend({
+        month: monthKey || result?.month,
+        websiteUrl: result?.websiteUrl || siteKey,
+        state: sharedSendState(result),
+        by,
+        account: result?.account || sharedAccount,
+        detail: result?.reason || '',
+      });
+
       sendJson(res, 200, result);
       return;
     }
@@ -1359,7 +1861,17 @@ const server = http.createServer(async (req, res) => {
       }
 
       const results = [];
+      const batchBy = operatorOf(req);
       for (const item of emails) {
+        const batchMonth = item.month || item.monthName || null;
+        const batchAccount = item.account || item.accountKey || 'CW';
+        sharedSend({
+          month: batchMonth,
+          websiteUrl: item.websiteUrl,
+          state: 'sending',
+          by: batchBy,
+          account: batchAccount,
+        });
         try {
           const sent = await sendSingleEmail({
             to: item.to,
@@ -1372,14 +1884,46 @@ const server = http.createServer(async (req, res) => {
             accountManager: item.accountManager || item.am,
             monthName: item.month || item.monthName,
           });
-          results.push({
-            websiteUrl: item.websiteUrl,
-            account: item.account || 'CW',
-            success: true,
-            to: item.to,
-            clickup: sent.clickup,
+          sharedSend({
+            month: batchMonth || sent?.month,
+            websiteUrl: sent?.websiteUrl || item.websiteUrl,
+            state: sharedSendState(sent),
+            by: batchBy,
+            account: batchAccount,
+            detail: sent?.reason || '',
           });
+          // sendSingleEmail() refuses a report that was already delivered this
+          // month and returns skipped:true without touching SMTP. Surface that
+          // as a skip rather than reporting a fresh send that never happened.
+          if (sent && sent.skipped) {
+            results.push({
+              websiteUrl: item.websiteUrl,
+              account: item.account || 'CW',
+              success: false,
+              skipped: true,
+              duplicate: true,
+              reason: sent.reason,
+              to: item.to,
+              clickup: sent.clickup,
+            });
+          } else {
+            results.push({
+              websiteUrl: item.websiteUrl,
+              account: item.account || 'CW',
+              success: true,
+              to: item.to,
+              clickup: sent.clickup,
+            });
+          }
         } catch (err) {
+          sharedSend({
+            month: batchMonth,
+            websiteUrl: item.websiteUrl,
+            state: 'failed',
+            by: batchBy,
+            account: batchAccount,
+            detail: err.message,
+          });
           results.push({
             websiteUrl: item.websiteUrl,
             account: item.account || 'CW',
@@ -1392,6 +1936,14 @@ const server = http.createServer(async (req, res) => {
       }
 
       sendJson(res, 200, { success: true, results });
+      return;
+    }
+
+    // API Route: Send registry (read-only) — everything already delivered, so
+    // an operator can see exactly why a repeat send is being refused.
+    if (pathname === '/api/send-guard' && method === 'GET') {
+      const sent = listSentReports();
+      sendJson(res, 200, { count: sent.length, sent });
       return;
     }
 
@@ -2953,52 +3505,12 @@ const server = http.createServer(async (req, res) => {
           let sheetSync = [];
           if (b.maintenanceStatus || b.maintenanceRaw || b.reportSentStatus || b.reportSentRaw || b.ga4 !== undefined) {
             try {
-              const { syncSiteStatusToSheet, syncStatusToDailyReviewSheet } = await import('./sheets.js');
-              const activeMonth = db.getActiveMonth();
-              const jobs = [];
-              // 1. CW/RM Maintenance sheet — correct month column
-              if (b.maintenanceStatus || b.maintenanceRaw) {
-                jobs.push({
-                  target: `${updatedRow.company || 'CW'} Maintenance (${activeMonth})`,
-                  promise: syncSiteStatusToSheet({
-                    account: updatedRow.company || 'CW',
-                    siteUrl: updatedRow.siteUrl,
-                    month: activeMonth,
-                    status: b.maintenanceRaw || b.maintenanceStatus,
-                  }),
-                });
-              }
-              // 2. Daily Review sheet — user tab Maintenance + Report Sent + GA4 columns (ACTIVE USERS ONLY)
-              if (updatedRow.userName) {
-                const u = (db.getUsers ? db.getUsers() : []).find(x => (x.name || '').toLowerCase() === (updatedRow.userName || '').toLowerCase() || x.id === updatedRow.userId);
-                if (!u || u.active !== false) {
-                  jobs.push({
-                    target: `Daily Review — ${updatedRow.userName} tab`,
-                    promise: syncStatusToDailyReviewSheet({
-                      userName: updatedRow.userName,
-                      siteUrl: updatedRow.siteUrl,
-                      rowIndex: updatedRow.rowIndex,
-                      maintenanceStatus: b.maintenanceStatus,
-                      maintenanceRaw: b.maintenanceRaw,
-                      reportSentStatus: b.reportSentStatus,
-                      reportSentRaw: b.reportSentRaw,
-                      ga4: b.ga4,
-                    }),
-                  });
-                } else {
-                  console.log('[daily-review-sync] Skipping ' + updatedRow.userName + ' (inactive user)');
-                }
-              }
-              // allSettled: one sheet failing must never hide the other's result.
-              const settled = await Promise.allSettled(jobs.map(j => j.promise));
-              sheetSync = settled.map((s, i) => {
-                const okResult = s.status === 'fulfilled' && !!(s.value && s.value.success !== false);
-                const error = s.status === 'rejected'
-                  ? (s.reason && s.reason.message ? s.reason.message : String(s.reason))
-                  : (s.value && s.value.error ? s.value.error : null);
-                if (!okResult) console.warn(`[sheet-writeback] ${jobs[i].target} failed: ${error}`);
-                return { target: jobs[i].target, ok: okResult, error };
-              });
+              // Write the edit to EVERY tab where this site appears (personal
+              // tabs, shared "A/B" tabs) and to the CW/RM Website List, and
+              // mirror it into the sibling member rows, so the whole sheet and
+              // every member view show one status instead of diverging.
+              const { propagateDailyReviewStatus } = await import('./dailyReviewPropagation.js');
+              sheetSync = await propagateDailyReviewStatus({ rows: [updatedRow], updates: b });
             } catch (e) {
               sheetSync = [{ target: 'Google Sheets', ok: false, error: e.message }];
               console.warn('[sheet-writeback] failed:', e.message);
@@ -3041,57 +3553,10 @@ const server = http.createServer(async (req, res) => {
         let sheetSync = [];
         if (b.updates?.maintenanceStatus || b.updates?.maintenanceRaw || b.updates?.reportSentStatus || b.updates?.reportSentRaw || b.updates?.ga4 !== undefined) {
           try {
-            const { syncSiteStatusToSheet, syncStatusToDailyReviewSheet } = await import('./sheets.js');
-            const activeM = db.getActiveMonth();
-            const activeUsersSet = new Set(
-              (db.getUsers ? db.getUsers() : [])
-                .filter(u => u.active !== false)
-                .map(u => (u.name || '').toLowerCase())
-            );
-            const jobs = [];
-            for (const r of rows) {
-              // 1. CW/RM Maintenance sheet month column
-              if (b.updates?.maintenanceStatus || b.updates?.maintenanceRaw) {
-                jobs.push({
-                  target: `${r.company || 'CW'} Maintenance (${activeM}) · ${r.siteUrl}`,
-                  promise: syncSiteStatusToSheet({
-                    account: r.company || 'CW',
-                    siteUrl: r.siteUrl,
-                    month: activeM,
-                    status: b.updates.maintenanceRaw || b.updates.maintenanceStatus,
-                  }),
-                });
-              }
-              // 2. Daily Review sheet user tab (ACTIVE USERS ONLY)
-              if (r.userName) {
-                if (activeUsersSet.size > 0 && !activeUsersSet.has((r.userName || '').toLowerCase())) {
-                  console.log('[daily-review-sync] Skipping ' + r.userName + ' (inactive user)');
-                  continue;
-                }
-                jobs.push({
-                  target: `Daily Review — ${r.userName} tab · ${r.siteUrl}`,
-                  promise: syncStatusToDailyReviewSheet({
-                    userName: r.userName,
-                    siteUrl: r.siteUrl,
-                    rowIndex: r.rowIndex,
-                    maintenanceStatus: b.updates.maintenanceStatus,
-                    maintenanceRaw: b.updates.maintenanceRaw,
-                    reportSentStatus: b.updates.reportSentStatus,
-                    reportSentRaw: b.updates.reportSentRaw,
-                    ga4: b.updates.ga4,
-                  }),
-                });
-              }
-            }
-            const settled = await Promise.allSettled(jobs.map(j => j.promise));
-            sheetSync = settled.map((s, i) => {
-              const okResult = s.status === 'fulfilled' && !!(s.value && s.value.success !== false);
-              const error = s.status === 'rejected'
-                ? (s.reason && s.reason.message ? s.reason.message : String(s.reason))
-                : (s.value && s.value.error ? s.value.error : null);
-              if (!okResult) console.warn(`[sheet-writeback] ${jobs[i].target} failed: ${error}`);
-              return { target: jobs[i].target, ok: okResult, error };
-            });
+            // Same propagation as the single-row PUT: every tab the site
+            // appears in, plus the Website List, updated once per physical row.
+            const { propagateDailyReviewStatus } = await import('./dailyReviewPropagation.js');
+            sheetSync = await propagateDailyReviewStatus({ rows, updates: b.updates || {} });
           } catch (e) {
             sheetSync = [{ target: 'Google Sheets', ok: false, error: e.message }];
             console.warn('[sheet-writeback] failed:', e.message);
@@ -5062,6 +5527,22 @@ function startServer(port, maxTries = 5) {
     startRagScheduler();
     refreshReportMirrorOnBoot();
 
+    // Startup SMTP credential check for CW and RM. Makes a bad/expired App
+    // Password LOUD at boot instead of discovering it one failed send at a time.
+    import('./mailer.js').then(async ({ verifyAllAccounts }) => {
+      try {
+        const accounts = await verifyAllAccounts();
+        for (const [key, r] of Object.entries(accounts)) {
+          console.log(`[smtp-check] ${key}: ${r.ok ? 'OK' : 'FAIL'} (${r.user || '?'})${r.ok ? '' : ' :: ' + r.error}`);
+        }
+        if (Object.values(accounts).some((a) => !a.ok)) {
+          console.warn('[smtp-check] A sender account cannot log in — mail will NOT send until its App Password is fixed in Mailer Settings.');
+        }
+      } catch (e) {
+        console.warn('[smtp-check] skipped:', e.message);
+      }
+    }).catch((e) => console.warn('[smtp-check] skipped:', e.message));
+
     // Auto-launch Cloudflare tunnel on local PC
     const isWorkerEnv = typeof fs.createWriteStream !== 'function' || typeof process?.versions?.node === 'undefined';
     if (!isWorkerEnv) {
@@ -5092,11 +5573,19 @@ function startServer(port, maxTries = 5) {
     }
     if (!isWorkerEnv && process.env.AUTO_TUNNEL !== 'false') {
       startCloudflareTunnel(port).then((tunnelUrl) => {
+        if (!tunnelUrl) {
+          // No verified URL. Printing "null" here is how a dead tunnel used to
+          // look like a success; the watchdog keeps retrying every minute.
+          console.warn('[tunnel] No working tunnel on boot — the watchdog will keep trying');
+          startTunnelWatchdog(port);
+          return;
+        }
         console.log(`============================================================`);
         console.log(`  🌐 CLOUD TUNNEL URL (Quick Public URL):`);
         console.log(`  👉 ${tunnelUrl}`);
         console.log(`  🔗 Live Dashboard: https://officeos-dashboard.taion16240.workers.dev`);
         console.log(`============================================================\n`);
+        startTunnelWatchdog(port);
       }).catch((e) => {
         console.log(`[tunnel] Note: Tunnel can be started from UI (${e.message})`);
       });

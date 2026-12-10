@@ -105,3 +105,11 @@ cloudflare-worker/.dev.vars
 data/.setup-complete
 
 backups/
+
+# Mailer shared live view + send-guard + run artefacts: these embed live preview
+# HTML, client recipients and per-site status. Machine-local runtime data.
+data/mailer-shared.json
+data/send-guard.json
+data/send-failed-cw-summary.json
+data/*.log
+_backup_before_merge_*/

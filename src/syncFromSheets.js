@@ -24,6 +24,16 @@ import {
 
 const RANGE = 'A1:ZZ2000';
 
+// Daily Review tabs whose rows also belong to somebody the title does not name.
+// "Rezwan/Shakib" is the RENAMED "Taion" tab: verified live 2026-11-09 — 23 of
+// the same 24 sites, and 20 of them sit at the exact same spreadsheet row
+// (gid 946385594). Taion still works that list, so his checklist must keep
+// following it instead of freezing at the last day the tab was called "Taion".
+// Keyed by lower-case tab title.
+const EXTRA_TAB_MEMBERS = {
+  'rezwan/shakib': ['Taion'],
+};
+
 const SHEET_IDS_FALLBACK = {
   MASTER_TRACKER:    '1VnI5ZxVr5QykBOwYDOLp_1bbCpApfc0Jwljf01Q7djU',
   // NOTE: no stale hardcoded DAILY_REVIEW id here on purpose. The sheet-manager
@@ -551,6 +561,21 @@ export async function importDailyReview(sites, userMap, ctx = makeCtx()) {
     const key = cleanDomainUrl(s.url);
     if (key && !existingSiteByUrl.has(key)) existingSiteByUrl.set(key, s);
   }
+
+  // A row's website cell is occasionally the site NAME ("The Dune Climb Inn")
+  // instead of a URL. Such a row has no dot and used to be dropped silently, so
+  // a site plainly listed in the sheet never reached the app. Resolve the name
+  // against the registry ("the dune climb inn" → duneclimbinn.com).
+  const siteNameKey = (v) => String(v || '')
+    .toLowerCase()
+    .replace(/^the\s+/, '')
+    .replace(/[^a-z0-9]/g, '');
+  const siteNameMap = new Map();
+  for (const s of sites) {
+    const host = cleanDomainUrl(s.url).replace(/^www\./, '');
+    const key = siteNameKey(host.split('.').slice(0, -1).join('.') || host);
+    if (key && !siteNameMap.has(key)) siteNameMap.set(key, s);
+  }
   // Which tabs to read. The Daily Review sheet is tab-per-person and the TAB
   // NAMES are the source of truth, so prefer the LIVE tab list: a renamed or
   // newly added teammate gets read, and a removed tab is never requested —
@@ -559,17 +584,51 @@ export async function importDailyReview(sites, userMap, ctx = makeCtx()) {
   let tabPlans = [];
   try {
     const titles = await listTabTitles(SHEET_IDS.DAILY_REVIEW);
-    const claimed = new Set();   // user ids already covered by one of their tabs
+    const claimed = new Set();   // user ids already covered by a PERSONAL tab
+    const planned = new Set();   // "tab::userId" — never read the same pair twice
+    const usersById = new Map(Object.values(userMap).filter(Boolean).map(u => [u.id, u]));
+    const resolveTitle = (name) =>
+      userMap[String(name || '').toLowerCase()] || (resolveUserByName(name) || {}).user || null;
+    const addPlan = (tab, dbUser, shared) => {
+      const key = `${tab.toLowerCase()}::${dbUser.id}`;
+      if (planned.has(key)) return;
+      planned.add(key);
+      tabPlans.push({ tab, dbUser, shared: !!shared });
+    };
+
     for (const rawTitle of titles || []) {
       const title = String(rawTitle || '').trim();
       if (!title) continue;
-      const dbUser = userMap[title.toLowerCase()] || (resolveUserByName(title) || {}).user || null;
-      // One person == one tab. A shared "A/B" tab must NOT be read a second time
-      // for a user who already has their own tab (its rows would be imported
-      // twice), and the same title must never be read twice.
+
+      // A title naming more than one person ("Rezwan/Shakib") is a SHARED list,
+      // not one person's tab. Its rows belong to every person named: measured
+      // live 2026-11-09, that tab holds 24 sites that appear in neither
+      // Rezwan's nor Shakib's own tab. The old one-person-one-tab rule resolved
+      // the title to the first name (token match → Rezwan), saw that Rezwan had
+      // already been read, and skipped the whole tab — so "The Dune Climb Inn"
+      // was in the sheet but invisible in the app.
+      const parts = title.split(/\s*(?:\/|&|\+|,)\s*/).map(s => s.trim()).filter(Boolean);
+      const named = [...new Set(
+        parts.map(resolveTitle).filter(Boolean).map(u => u.id)
+      )].map(id => usersById.get(id) || null).filter(Boolean);
+
+      // People who work this tab without being named in its title (a rename).
+      const extraUsers = (EXTRA_TAB_MEMBERS[title.toLowerCase()] || [])
+        .map(resolveTitle)
+        .filter(u => u && !named.some(x => x.id === u.id));
+      for (const u of extraUsers) named.push(u);
+
+      if ((parts.length > 1 && named.length > 1) || extraUsers.length) {
+        for (const u of named) addPlan(title, u, true);
+        continue;
+      }
+
+      const dbUser = named[0] || null;
+      // One person == one PERSONAL tab: a duplicate personal tab for the same
+      // person is skipped so its rows are not imported twice.
       if (!dbUser || claimed.has(dbUser.id)) continue;
       claimed.add(dbUser.id);
-      tabPlans.push({ tab: title, dbUser });
+      addPlan(title, dbUser, false);
     }
   } catch (e) {
     console.warn('[sync] daily-review tab list unavailable, using built-in names:', e.message);
@@ -648,7 +707,21 @@ export async function importDailyReview(sites, userMap, ctx = makeCtx()) {
         if (!rawUrl && r[0] && r[0].includes('.') && isNaN(r[0])) {
           rawUrl = r[0].trim();
         }
-        if (!rawUrl || rawUrl === '-' || rawUrl.length < 4 || !rawUrl.includes('.')) return;
+        if (!rawUrl || rawUrl === '-' || rawUrl.length < 4) return;
+
+        let resolvedSite = null;
+        if (!rawUrl.includes('.')) {
+          // A name, not a URL — resolve it to a known site instead of dropping
+          // the row (this is how "The Dune Climb Inn" was lost).
+          resolvedSite = siteNameMap.get(siteNameKey(rawUrl)) || null;
+          if (!resolvedSite) {
+            console.warn(
+              `[sync] daily-review "${tab}" row ${rowIdx + 2}: "${rawUrl}" is not a URL and matches no known site — row skipped`
+            );
+            return;
+          }
+          rawUrl = resolvedSite.url;
+        }
 
         // Ensure proper protocol
         if (!/^https?:\/\//i.test(rawUrl)) {
@@ -660,7 +733,7 @@ export async function importDailyReview(sites, userMap, ctx = makeCtx()) {
           : (r.find(c => typeof c === 'string' && (c.trim() === 'CW' || c.trim() === 'RM')) || '');
 
         // Find or create the site record
-        let site = sites.find(s => urlMatch(s.url, rawUrl));
+        let site = resolvedSite || sites.find(s => urlMatch(s.url, rawUrl));
         if (!site) {
           // If the URL lives in the DB registry (e.g. added via the UI but not
           // yet appearing in the CW/RM "Website List"), reuse its stable id and
@@ -751,7 +824,7 @@ export async function importDailyReview(sites, userMap, ctx = makeCtx()) {
           // Dashboard-only visibility flag. A full sheet sync must never
           // resurrect a row the team deliberately hid.
           hidden: existingDr?.hidden === true || existingDr?.hidden === 'true' || existingDr?.hidden === 1,
-          ...provenance('DAILY_REVIEW', dbUser.name, rowIdx + 2),
+          ...provenance('DAILY_REVIEW', tab, rowIdx + 2),
           maintenanceStatus: existingDr && !maintRaw ? existingDr.maintenanceStatus : normStatus(maintRaw),
           maintenanceRaw: existingDr && !maintRaw ? existingDr.maintenanceRaw : maintRaw,
           reportSentStatus: existingDr && !sentRaw ? existingDr.reportSentStatus : normStatus(sentRaw),
@@ -769,6 +842,11 @@ export async function importDailyReview(sites, userMap, ctx = makeCtx()) {
         });
       });
     } catch (e) {
+      // This user may have more than one tab (a personal one plus a shared
+      // "A/B" list). A failed read means their row set is NOT complete this
+      // run, so carry-forward must keep their existing rows instead of letting
+      // the tab that did read wipe them.
+      readOkUserId.delete(user.id);
       console.error(`[sync] daily-review ${user.name} failed:`, e.message);
     }
     report(`Daily review: ${user.name}`, 25 + Math.round((i + 1) / tabPlans.length * 25));

@@ -1465,6 +1465,7 @@ export async function batchUpdateDailyReviewTab({ userName, updates }) {
  */
 export async function syncStatusToDailyReviewSheet({
   userName,
+  tabName: tabNameOverride,
   siteUrl,
   rowIndex,
   maintenanceStatus,
@@ -1499,7 +1500,10 @@ export async function syncStatusToDailyReviewSheet({
   const dailyReviewSheetId = item.spreadsheetId;
 
   const sheets = await getSheetsClient();
-  const tabName = userName;
+  // The physical tab is normally the user's own tab, but a site can live in a
+  // SHARED tab ("Rezwan/Shakib") whose name is not the user's. Callers pass the
+  // row's sourceTab so the write lands on the row the app actually imported.
+  const tabName = String(tabNameOverride || userName || '').trim();
 
   let tabRows;
   try {
@@ -1565,26 +1569,49 @@ export async function syncStatusToDailyReviewSheet({
     return -1;
   })();
 
-  let sheetRow = (rowIndex && rowIndex >= 2) ? rowIndex : null;
-  if (!sheetRow) {
-    const normSearch = (siteUrl || '')
-      .toLowerCase()
-      .replace(/^https?:\/\//g, '')
-      .replace(/^www\./g, '')
-      .replace(/\/+$/g, '')
-      .trim();
+  // Locate the physical row. A URL match is preferred over a stored rowIndex,
+  // because rows move when someone sorts/inserts in the sheet; rowIndex is only
+  // trusted when the cell there is blank or actually belongs to this site. This
+  // is what makes writing to a SHARED tab ("Rezwan/Shakib") safe, and it also
+  // refuses a stale index that now points at a different site.
+  const stripUrl = (u) => String(u || '')
+    .toLowerCase()
+    .replace(/^https?:\/\//g, '')
+    .replace(/^www\./g, '')
+    .replace(/\/+$/g, '')
+    .trim();
+  const nameKey = (v) => String(v || '')
+    .toLowerCase()
+    .replace(/^the\s+/, '')
+    .replace(/[^a-z0-9]/g, '');
+  const normSearch = stripUrl(siteUrl);
+  const hostSearch = normSearch.split('/')[0];
+  const nameSearch = nameKey(hostSearch.split('.').slice(0, -1).join('.') || hostSearch);
+  const rowMatches = (cell) => {
+    const c = stripUrl(cell);
+    if (!c) return false;
+    if (c === normSearch || c.includes(normSearch) || normSearch.includes(c)) return true;
+    const cHost = c.split('/')[0];
+    const cName = nameKey(cHost.split('.').slice(0, -1).join('.') || cHost);
+    return !!cName && cName === nameSearch;
+  };
 
-    for (let i = 1; i < tabRows.length; i++) {
-      const rawUrl = (tabRows[i][urlCol] || '')
-        .toLowerCase()
-        .replace(/^https?:\/\//g, '')
-        .replace(/^www\./g, '')
-        .replace(/\/+$/g, '')
-        .trim();
-      if (rawUrl && (rawUrl === normSearch || rawUrl.includes(normSearch) || normSearch.includes(rawUrl))) {
-        sheetRow = i + 1;
-        break;
-      }
+  const matches = [];
+  for (let i = 1; i < tabRows.length; i++) {
+    if (rowMatches(tabRows[i][urlCol])) matches.push(i + 1);
+  }
+
+  let sheetRow = null;
+  if (matches.length) {
+    sheetRow = (rowIndex && matches.includes(rowIndex)) ? rowIndex : matches[0];
+  } else if (rowIndex && rowIndex >= 2) {
+    const cell = (tabRows[rowIndex - 1] || [])[urlCol];
+    if (!String(cell || '').trim() || rowMatches(cell)) {
+      sheetRow = rowIndex;
+    } else {
+      console.warn(
+        `[daily-review-sync] Stored row ${rowIndex} in "${tabName}" now holds "${cell}" — refusing to overwrite it for "${siteUrl}"`
+      );
     }
   }
 

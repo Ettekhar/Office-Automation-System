@@ -1,8 +1,8 @@
 {
-  "lastSync": "2026-09-25T08:25:50.166Z",
+  "lastSync": "2026-12-10T12:07:41.642Z",
   "version": 0,
-  "syncDuration": 10,
-  "activeMonth": "September 26",
+  "syncDuration": 13,
+  "activeMonth": "November 26",
   "months": [
     "September",
     "September 26",
@@ -11,5 +11,155 @@
     "November"
   ],
   "lastMonthAdded": "September 26",
-  "lastMonthAddedAt": "2026-09-11T11:41:54.281Z"
+  "lastMonthAddedAt": "2026-09-11T11:41:54.281Z",
+  "uptimeAlerts": [
+    {
+      "type": "up",
+      "siteId": "6cb274bf-6902-471e-a971-783dd0334c56",
+      "url": "Note:https://morrisonhouse.com/",
+      "at": "2026-12-10T11:57:51.673Z",
+      "downSince": null,
+      "downMs": null
+    },
+    {
+      "type": "down",
+      "siteId": "a1b700eb-b954-4a77-b69b-8c5dc542248c",
+      "url": "http://margatemasjid.org/",
+      "account": "RM",
+      "at": "2026-12-10T11:57:58.775Z",
+      "statusCode": null,
+      "error": "Timeout"
+    },
+    {
+      "type": "down",
+      "siteId": "970c9238-d2ee-42fc-ba76-e0967ef98052",
+      "url": "https://chathamlodgingtrust.com/",
+      "account": "CW",
+      "at": "2026-12-10T12:06:52.704Z",
+      "statusCode": null,
+      "error": "fetch failed"
+    },
+    {
+      "type": "down",
+      "siteId": "cad365d8-e0fd-4115-9bdd-97fd35da33b3",
+      "url": "https://seaworthynola.com/",
+      "account": "CW",
+      "at": "2026-12-10T12:06:53.501Z",
+      "statusCode": null,
+      "error": "fetch failed"
+    },
+    {
+      "type": "down",
+      "siteId": "7e87d03c-214d-46f2-a01a-9bf8756e5809",
+      "url": "https://thebarnett.com/",
+      "account": "CW",
+      "at": "2026-12-10T12:06:53.558Z",
+      "statusCode": null,
+      "error": "fetch failed"
+    },
+    {
+      "type": "down",
+      "siteId": "d0843aad-d967-4d51-bf57-44e4bd93a0f9",
+      "url": "https://salonsalonnola.com/",
+      "account": "CW",
+      "at": "2026-12-10T12:06:53.587Z",
+      "statusCode": null,
+      "error": "fetch failed"
+    },
+    {
+      "type": "down",
+      "siteId": "93aa61f1-3ccf-4a3e-9020-71ee421a6993",
+      "url": "https://maisonmetier.com/",
+      "account": "CW",
+      "at": "2026-12-10T12:06:53.721Z",
+      "statusCode": null,
+      "error": "fetch failed"
+    },
+    {
+      "type": "down",
+      "siteId": "9f761c7a-508e-42cb-a6e6-e5ee57deb83f",
+      "url": "https://goodmeasurenola.com/",
+      "account": "CW",
+      "at": "2026-12-10T12:06:53.830Z",
+      "statusCode": null,
+      "error": "fetch failed"
+    },
+    {
+      "type": "down",
+      "siteId": "01bd97ed-5262-40b3-b8d5-cfedeabe5bba",
+      "url": "https://bruttoamericano.com/",
+      "account": "CW",
+      "at": "2026-12-10T12:06:55.449Z",
+      "statusCode": null,
+      "error": "fetch failed"
+    },
+    {
+      "type": "up",
+      "siteId": "cad365d8-e0fd-4115-9bdd-97fd35da33b3",
+      "url": "https://seaworthynola.com/",
+      "at": "2026-12-10T12:12:51.717Z",
+      "downSince": "2026-12-10T12:06:53.501Z",
+      "downMs": 358216
+    },
+    {
+      "type": "up",
+      "siteId": "d0843aad-d967-4d51-bf57-44e4bd93a0f9",
+      "url": "https://salonsalonnola.com/",
+      "at": "2026-12-10T12:12:51.718Z",
+      "downSince": "2026-12-10T12:06:53.587Z",
+      "downMs": 358131
+    },
+    {
+      "type": "up",
+      "siteId": "970c9238-d2ee-42fc-ba76-e0967ef98052",
+      "url": "https://chathamlodgingtrust.com/",
+      "at": "2026-12-10T12:12:51.717Z",
+      "downSince": "2026-12-10T12:06:52.704Z",
+      "downMs": 359013
+    },
+    {
+      "type": "up",
+      "siteId": "9f761c7a-508e-42cb-a6e6-e5ee57deb83f",
+      "url": "https://goodmeasurenola.com/",
+      "at": "2026-12-10T12:12:51.719Z",
+      "downSince": "2026-12-10T12:06:53.830Z",
+      "downMs": 357889
+    },
+    {
+      "type": "up",
+      "siteId": "93aa61f1-3ccf-4a3e-9020-71ee421a6993",
+      "url": "https://maisonmetier.com/",
+      "at": "2026-12-10T12:12:51.719Z",
+      "downSince": "2026-12-10T12:06:53.721Z",
+      "downMs": 357998
+    },
+    {
+      "type": "up",
+      "siteId": "01bd97ed-5262-40b3-b8d5-cfedeabe5bba",
+      "url": "https://bruttoamericano.com/",
+      "at": "2026-12-10T12:12:51.719Z",
+      "downSince": "2026-12-10T12:06:55.449Z",
+      "downMs": 356270
+    },
+    {
+      "type": "up",
+      "siteId": "7e87d03c-214d-46f2-a01a-9bf8756e5809",
+      "url": "https://thebarnett.com/",
+      "at": "2026-12-10T12:12:51.718Z",
+      "downSince": "2026-12-10T12:06:53.558Z",
+      "downMs": 358160
+    }
+  ],
+  "uptimeMeta": {
+    "lastSweepAt": "2026-12-10T22:24:17.002Z",
+    "lastSweepMs": 14034,
+    "lastSweepSource": "local",
+    "lastSweepChecked": 97,
+    "lastSweepOnline": 95,
+    "lastSweepOffline": 2,
+    "lastSweepUnknown": 0,
+    "lastSweepSkippedInfra": 0,
+    "sweepCount": 149,
+    "lastTransitionAt": "2026-12-10T12:13:05.737Z"
+  }
 }

@@ -13,7 +13,10 @@ const transporterMap = new Map();
 
 export function getTransporter(accountKey = 'CW') {
   const acct = getAccountConfig(accountKey);
-  const cacheKey = `${acct.smtp.host}:${acct.smtp.port}:${acct.smtp.user}`;
+  // Include the password in the cache key: rotating CW_SMTP_PASS (e.g. a fresh
+  // Gmail App Password) must build a NEW transporter, not silently reuse the
+  // cached one that was created with the broken password.
+  const cacheKey = `${acct.smtp.host}:${acct.smtp.port}:${acct.smtp.user}:${acct.smtp.pass}`;
 
   if (transporterMap.has(cacheKey)) {
     return transporterMap.get(cacheKey);
@@ -29,6 +32,49 @@ export function getTransporter(accountKey = 'CW') {
   transporterMap.set(cacheKey, transporter);
   return transporter;
 }
+
+// ─── SMTP credential checker (CW / RM) ───────────────────────────────────────
+// A rotated/expired App Password used to surface only as a failed batch: every
+// send in the run died one-by-one with "535 Username and Password not
+// accepted". These helpers turn that into ONE clear result up front. The check
+// runs before a real send (so a bad password aborts with a specific message),
+// at server startup (so it is loud at boot), and on /api/mailer/health.
+const verifyCache = new Map(); // accountKey -> { pass, at, ok, error, user }
+
+function publicSmtpResult(entry) {
+  // Never expose the password (or the cache's internal fields) to callers.
+  const { pass, ...pub } = entry;
+  return pub;
+}
+
+export async function verifyAccountSmtp(accountKey = 'CW', { force = false } = {}) {
+  const acct = getAccountConfig(accountKey);
+  const pass = acct.smtp.pass || '';
+  const cached = verifyCache.get(accountKey);
+  if (!force && cached && cached.pass === pass && Date.now() - cached.at < 10 * 60 * 1000) {
+    return publicSmtpResult(cached);
+  }
+  let entry;
+  try {
+    await getTransporter(accountKey).verify();
+    entry = { account: accountKey, user: acct.smtp.user, ok: true, error: null, pass, at: Date.now(), checkedAt: new Date().toISOString() };
+  } catch (e) {
+    entry = { account: accountKey, user: acct.smtp.user, ok: false, error: e.message, pass, at: Date.now(), checkedAt: new Date().toISOString() };
+  }
+  verifyCache.set(accountKey, entry);
+  return publicSmtpResult(entry);
+}
+
+export async function verifyAllAccounts({ force = false } = {}) {
+  const out = {};
+  for (const key of ['CW', 'RM']) {
+    try { out[key] = await verifyAccountSmtp(key, { force }); }
+    catch (e) { out[key] = { account: key, ok: false, error: e.message }; }
+  }
+  return out;
+}
+
+export function clearSmtpVerifyCache() { verifyCache.clear(); }
 
 /**
  * websiteUrl + reportMonth (from getReportMonthInfo) drive the subject line:
@@ -380,6 +426,16 @@ export async function sendReportEmail({ to, subject, html, dryRun, accountKey = 
 
   const { finalHtml, attachments: autoAttachments } = prepareEmailAttachments(html);
   const allAttachments = [...(attachments || []), ...autoAttachments];
+
+  // Fail fast with ONE specific message if this account's SMTP login is bad,
+  // instead of attempting (and reporting) a failure for every recipient.
+  const smtpHealth = await verifyAccountSmtp(accountKey);
+  if (!smtpHealth.ok) {
+    throw new Error(
+      `SMTP login failed for ${smtpHealth.user} (${accountKey}): ${smtpHealth.error} | ` +
+      `No mail was sent. Update the ${accountKey} SMTP App Password in Mailer Settings.`
+    );
+  }
 
   const t = getTransporter(accountKey);
   const mailOptions = {

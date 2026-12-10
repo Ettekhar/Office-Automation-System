@@ -122,6 +122,44 @@
       <div id="smtpInfoAccounts" class="smtp-info-accounts">Loading...</div>
     </div>
 
+    <!-- Read-only reviewer notice (?view=1) -->
+    <div id="readOnlyBanner" class="read-only-banner hidden">
+      <strong>Colleague link.</strong> You can open, edit and save any report — changes show up for everyone straight away. Sending mail and ClickUp updates stay with the operator.
+    </div>
+
+    <!-- Shared live view: who is watching, who is doing what, live activity -->
+    <div id="sharedBar" class="shared-bar">
+      <div class="shared-bar-left">
+        <span id="sharedDot" class="shared-dot connecting"></span>
+        <span id="sharedLabel" class="shared-label">Connecting to shared view...</span>
+        <span id="sharedViewers" class="shared-viewers"></span>
+      </div>
+      <div class="shared-bar-right">
+        <label id="operatorLabel" for="operatorNameInput" class="shared-operator-label">You are:</label>
+        <input id="operatorNameInput" class="shared-operator-input" type="text" maxlength="40"
+               autocomplete="off" spellcheck="false" placeholder="Your name">
+        <span id="sharedUpdated" class="shared-updated"
+              title="The shared view refreshes itself. This is the last successful refresh."></span>
+        <span id="sharedLastActivity" class="shared-last-activity">No activity yet</span>
+        <!-- Share panel (operator only). The read-only link is shown as text as
+             well as copied, so it can be read out or pasted by hand when the
+             clipboard is blocked. It is refreshed on a timer because the tunnel
+             URL changes on every restart. -->
+        <span id="viewerLinkGroup" class="viewer-link-group">
+          <input id="viewerLinkInput" class="viewer-link-input" type="text" readonly
+                 autocomplete="off" spellcheck="false"
+                 placeholder="Waiting for the public link..."
+                 title="Read-only link to send to your colleague" aria-label="Read-only viewer link">
+          <button id="sharedCopyLinkBtn" class="btn btn-secondary btn-sm" type="button"
+                  title="Copy the read-only viewer link to send to your colleague">Copy link</button>
+          <button id="sharedOpenLinkBtn" class="btn btn-secondary btn-sm" type="button"
+                  title="Open the viewer link in a new tab">Open</button>
+        </span>
+        <button id="sharedFeedToggle" class="btn btn-secondary btn-sm" type="button">Activity</button>
+      </div>
+    </div>
+    <div id="sharedFeed" class="shared-feed hidden"></div>
+
     <!-- Main Container -->
     <main class="main-content">
       <!-- Overview Statistics Grid -->
@@ -398,19 +436,19 @@
 
         <p style="margin:0 0 6px; font-size:12.5px; color:var(--text-muted, #6b7280); line-height:1.6;">
           <b>Where the link goes &mdash; you choose the words.</b> Wrap the exact words that
-          should become the link in <code style="background:#f3f4f6; padding:1px 5px; border-radius:3px;">{{link:&hellip;}}</code>.
+          should become the link in <code class="code-chip">{{link:&hellip;}}</code>.
           The recipient sees your sentence unchanged, with only those words clickable.
           Starting from &ldquo;&hellip;remediation details are available here.&rdquo;:
         </p>
-        <div style="margin:0 0 10px; font-size:12.5px; color:var(--text-muted, #6b7280); line-height:1.9; border-left:3px solid var(--border, #d1d5db); padding-left:12px;">
-          <div>Link on <em>here</em> &nbsp;&rarr;&nbsp; <code style="background:#f3f4f6; padding:1px 5px; border-radius:3px;">&hellip;details are available {{link:here}}.</code></div>
-          <div>Link on <em>available</em> &nbsp;&rarr;&nbsp; <code style="background:#f3f4f6; padding:1px 5px; border-radius:3px;">&hellip;details are {{link:available}} here.</code></div>
-          <div>Link on <em>both</em> &nbsp;&rarr;&nbsp; <code style="background:#f3f4f6; padding:1px 5px; border-radius:3px;">&hellip;details are {{link:available here}}.</code></div>
-          <div>Different wording &nbsp;&rarr;&nbsp; <code style="background:#f3f4f6; padding:1px 5px; border-radius:3px;">&hellip;details are {{link:available in the audit report}}.</code></div>
-          <div>Several links in one message &nbsp;&rarr;&nbsp; <code style="background:#f3f4f6; padding:1px 5px; border-radius:3px;">{{link:first}} and {{link:second}}</code> both work.</div>
+        <div style="margin:0 0 10px; font-size:12.5px; color:var(--text-muted, #6b7280); line-height:1.9; border-left:3px solid var(--border-color); padding-left:12px;">
+          <div>Link on <em>here</em> &nbsp;&rarr;&nbsp; <code class="code-chip">&hellip;details are available {{link:here}}.</code></div>
+          <div>Link on <em>available</em> &nbsp;&rarr;&nbsp; <code class="code-chip">&hellip;details are {{link:available}} here.</code></div>
+          <div>Link on <em>both</em> &nbsp;&rarr;&nbsp; <code class="code-chip">&hellip;details are {{link:available here}}.</code></div>
+          <div>Different wording &nbsp;&rarr;&nbsp; <code class="code-chip">&hellip;details are {{link:available in the audit report}}.</code></div>
+          <div>Several links in one message &nbsp;&rarr;&nbsp; <code class="code-chip">{{link:first}} and {{link:second}}</code> both work.</div>
         </div>
         <p style="margin:0 0 6px; font-size:12.5px; color:var(--text-muted, #6b7280); line-height:1.6;">
-          <code style="background:#f3f4f6; padding:1px 5px; border-radius:3px;">{{link}}</code> with no words links the word
+          <code class="code-chip">{{link}}</code> with no words links the word
           <em>here</em>. A blank line starts a new paragraph; a single line break becomes
           a line break. With <b>no marker at all</b>, the link falls back to the last
           standalone <em>here</em> &mdash; which is why the message already registered works
@@ -418,11 +456,11 @@
         </p>
         <p style="margin:0 0 10px; font-size:12.5px; color:var(--text-muted, #6b7280); line-height:1.6;">
           <b>The link URL is not typed here.</b> It always comes from the report tab cell
-          <code style="background:#f3f4f6; padding:1px 5px; border-radius:3px;">a11y:https://&hellip;</code>,
+          <code class="code-chip">a11y:https://&hellip;</code>,
           so each site links to its own document. The <b>condition is any keyword you
-          like</b> &mdash; <code style="background:#f3f4f6; padding:1px 5px; border-radius:3px;">a11y</code>,
-          <code style="background:#f3f4f6; padding:1px 5px; border-radius:3px;">link</code>,
-          <code style="background:#f3f4f6; padding:1px 5px; border-radius:3px;">ADA Review</code> &mdash; just put the same word
+          like</b> &mdash; <code class="code-chip">a11y</code>,
+          <code class="code-chip">link</code>,
+          <code class="code-chip">ADA Review</code> &mdash; just put the same word
           in the cell. A cell with the word on its own (no link) still adds the message,
           unlinked.
         </p>
@@ -469,13 +507,13 @@
           </table>
         </div>
 
-        <div style="display:flex; gap:10px; align-items:flex-end; flex-wrap:wrap; margin-top:14px; padding-top:14px; border-top:1px solid var(--border, #e5e7eb);">
+        <div style="display:flex; gap:10px; align-items:flex-end; flex-wrap:wrap; margin-top:14px; padding-top:14px; border-top:1px solid var(--border-color);">
           <div style="flex:0 0 200px;">
             <label for="condNoteConditionInput" style="display:block; font-size:12px; font-weight:600; margin-bottom:4px;">
               Condition
             </label>
             <input id="condNoteConditionInput" type="text" placeholder="e.g. a11y"
-                   style="width:100%; padding:8px 10px; border:1px solid var(--border, #d1d5db); border-radius:6px; font-size:13px; background:var(--bg, #fff); color:inherit;" />
+                   class="cond-field" />
           </div>
           <div style="flex:1 1 380px;">
             <label for="condNoteMessageInput" style="display:block; font-size:12px; font-weight:600; margin-bottom:4px;">
@@ -483,7 +521,7 @@
             </label>
             <textarea id="condNoteMessageInput" rows="2"
                       placeholder="We reviewed the latest ADA accessibility audit&hellip; available {{link:here}}."
-                      style="width:100%; padding:8px 10px; border:1px solid var(--border, #d1d5db); border-radius:6px; font-size:13px; resize:vertical; background:var(--bg, #fff); color:inherit; font-family:inherit;"></textarea>
+                      class="cond-field"></textarea>
           </div>
           <button id="condNoteAddBtn" class="btn btn-primary">Add Note</button>
         </div>
@@ -578,8 +616,8 @@
                 <span class="cu-detail-label">Live Task Status:</span>
                 <span class="cu-detail-val">
                   <span id="cuLiveStatusPill" class="cu-status-pill">Unknown</span>
-                  <span class="cu-status-arrow">➜</span>
-                  <span class="cu-status-pill cu-status-pill-closed">Closed</span>
+                  <span id="cuStatusArrow" class="cu-status-arrow">➜</span>
+                  <span id="cuTargetStatusPill" class="cu-status-pill cu-status-pill-closed">Closed</span>
                 </span>
               </div>
               <div class="cu-detail-item cu-item-am">
@@ -679,6 +717,16 @@
             <span id="modalSendBtnLabel">Send Email + ClickUp</span>
           </button>
         </div>
+
+        <!-- Single-send typed confirmation. Shown by the send button; the send
+             does not start until SEND is typed and "Confirm & Send" pressed. -->
+        <div id="modalSendConfirmBar" class="send-confirm-bar hidden">
+          <span id="modalSendConfirmLabel" class="send-confirm-label">Type <strong>SEND</strong> to confirm this send.</span>
+          <input id="modalSendConfirmInput" class="send-confirm-input" type="text" autocomplete="off"
+                 spellcheck="false" placeholder="SEND" aria-label="Type SEND to confirm the send">
+          <button id="modalSendConfirmGoBtn" class="btn btn-success" disabled>Confirm &amp; Send</button>
+          <button id="modalSendCancelBtn" class="btn btn-secondary">Cancel</button>
+        </div>
       </div>
     </div>
   </div>
@@ -766,6 +814,7 @@
               <span id="cuBulkReadyCount" class="cu-badge cu-badge-ready" style="font-size:11px;">0 Ready</span>
               <span id="cuBulkWarningCount" class="cu-badge cu-badge-pending" style="font-size:11px;display:none;">0 Warnings</span>
               <span id="cuBulkNoTaskCount" class="cu-badge cu-badge-no-task" style="font-size:11px;">0 No Task URL</span>
+          <span id="cuBulkSkippedCount" class="cu-badge cu-badge-pending" style="font-size:11px;display:none;">0 Not In Progress</span>
             </div>
           </div>
           <div style="max-height:420px;overflow-y:auto;">
@@ -832,6 +881,15 @@
               <small>Simulates sending and records previews without emailing clients.</small>
             </div>
           </div>
+
+          <!-- Typed confirmation: a real batch never starts from a single click. -->
+          <div id="batchConfirmBlock" class="send-confirm-block">
+            <label class="send-confirm-label" for="batchConfirmInput">
+              Type <strong>SEND</strong> below to unlock the button — a real send emails clients.
+            </label>
+            <input id="batchConfirmInput" class="send-confirm-input" type="text" autocomplete="off"
+                   spellcheck="false" placeholder="SEND" aria-label="Type SEND to confirm sending reports">
+          </div>
         </div>
 
         <!-- Sending Progress & Live Feedback -->
@@ -856,6 +914,39 @@
     </div>
   </div>
 
+  <!-- Generic typed confirmation for the bulk send buttons in the ClickUp panel -->
+  <div id="typedConfirmModal" class="modal-backdrop hidden">
+    <div class="modal-window modal-compact">
+      <div class="modal-header">
+        <h2 id="typedConfirmTitle">Confirm send</h2>
+        <button id="closeTypedConfirmBtn" class="btn-icon">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <p id="typedConfirmMessage" style="font-size:13px;line-height:1.6;margin:0;"></p>
+        <ul id="typedConfirmList" class="typed-confirm-list"></ul>
+
+        <div class="send-confirm-block">
+          <label class="send-confirm-label" for="typedConfirmInput">
+            Type <strong>SEND</strong> below to unlock the button.
+          </label>
+          <input id="typedConfirmInput" class="send-confirm-input" type="text" autocomplete="off"
+                 spellcheck="false" placeholder="SEND" aria-label="Type SEND to confirm">
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="typedConfirmCancelBtn" class="btn btn-secondary">Cancel</button>
+        <button id="typedConfirmGoBtn" class="btn btn-success" disabled>Confirm &amp; Send</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Refresh Confirm Modal (shown when edited previews exist) -->
   <div id="refreshConfirmModal" class="modal-backdrop hidden">
     <div class="modal-window refresh-confirm-modal">
@@ -870,11 +961,15 @@
         <h2>Refresh Data from Google Sheets</h2>
       </div>
       <div class="modal-body">
-        <div class="refresh-edited-notice">
+        <div class="refresh-edited-notice" id="refreshEditedNotice">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
           You have <strong id="refreshEditedCount">0</strong> customized email(s) with edits not yet sent.
         </div>
-        <p class="refresh-modal-desc">What would you like to do with your custom edits?</p>
+        <div class="refresh-edited-notice hidden" id="refreshNoEditsNotice">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
+          No custom edits are stored right now &mdash; nothing below can be lost.
+        </div>
+        <p class="refresh-modal-desc" id="refreshModalDesc">What would you like to do with your custom edits?</p>
         <div class="refresh-options">
           <label class="refresh-option-card" id="optionKeepEdits">
             <input type="radio" name="refreshMode" value="keep" checked>

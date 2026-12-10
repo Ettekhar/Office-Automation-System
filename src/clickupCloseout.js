@@ -42,7 +42,10 @@ function autoCloseEnabled() {
 export async function runClickUpCloseout({ dryRun = true } = {}) {
   const overview = await getOverviewData(null, 'all');
   const sites = Array.isArray(overview?.sites) ? overview.sites : [];
-  const monthName = overview.selectedMonth?.name || overview.selectedMonth?.monthName || '';
+  const monthName = overview.selectedMonth?.displayName
+    || overview.selectedMonth?.name
+    || overview.selectedMonth?.monthName
+    || '';
   const enabled = autoCloseEnabled();
   // Roster-first AM resolution context (cached ClickUp roster + operator-
   // promoted pairs), fetched once so every preview matches what a live run

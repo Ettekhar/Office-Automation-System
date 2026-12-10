@@ -13,6 +13,767 @@ let activeEditorTab = 'visual'; // 'visual' | 'html'
 // Global send mode: 'email+clickup' | 'email' | 'clickup'
 let globalSendMode = 'email+clickup';
 
+// --- Shared live view -------------------------------------------------------
+// See src/mailerShared.js. The generated previews, per-site send status and the
+// activity feed live on the SERVER, so a colleague opening the same link sees
+// this session instead of an empty dashboard. `?view=1` is the reviewer link:
+// same visibility, send buttons disabled (a guard-rail, not a login).
+let READ_ONLY = new URLSearchParams(location.search).get('view') === '1';
+let sharedState = { previews: {}, status: {}, activity: [], monthMeta: {}, viewers: 0, activeMonth: null };
+let sharedES = null;
+let sharedConnection = 'connecting'; // connecting | live | reconnecting | offline | unsupported
+let sharedRenderTimer = null;
+let sharedRefreshTimer = null;
+// When the shared state was last pulled successfully. Drives the "updated Xs
+// ago" line, and lets the bar say "Auto-refreshing" when the SSE stream is down
+// but the poll is still keeping this browser current.
+let sharedLastUpdate = 0;
+// Per-tab guards. The broadcast of a browser's OWN action comes back on the same
+// stream as everyone else's changes, and must not be treated as one of them —
+// otherwise saving an edit would immediately discard it, and running "Generate
+// All Previews" would throw away the previews it just built.
+let localEditEcho = { site: null, until: 0 };
+let localGenerateEcho = 0;
+// Stops "you have unsaved edits here" from re-firing on every poll for the same
+// stale revision.
+let lastStaleWarn = '';
+
+// Stamped on every change to this file.
+//
+// A dashboard left open for days keeps running the code it loaded: the server
+// serves the new script, but the page never asks for it again. That makes a
+// shipped fix look like it did nothing — the bug is gone from the file and still
+// on screen. checkForNewBuild() spots the mismatch and reloads on its own.
+const APP_BUILD = 'build-2026-11-11-month-labels-3';
+let buildCheckedAt = 0;
+let buildReloading = false;
+
+/** Is the operator mid-way through something a reload would throw away? */
+function workInProgress() {
+  const modalOpen = previewModal && !previewModal.classList.contains('hidden');
+  const batchRunning = batchProgressView && !batchProgressView.classList.contains('hidden');
+  const typedOpen = typedConfirmModal && !typedConfirmModal.classList.contains('hidden');
+  return (modalOpen && previewEditorIsDirty()) || batchRunning || typedOpen || refreshInProgress;
+}
+
+/**
+ * Reload once if this tab is running older code than the server now serves.
+ * Waits for a quiet moment rather than yanking an unsaved edit or a send away.
+ */
+async function checkForNewBuild() {
+  if (buildReloading) return;
+  if (Date.now() - buildCheckedAt < 60_000) return;
+  buildCheckedAt = Date.now();
+  try {
+    const res = await fetch('/app.js', { cache: 'no-store' });
+    if (!res.ok) return;
+    const served = await res.text();
+    if (served.includes(APP_BUILD)) return; // this tab is current
+    if (workInProgress()) {
+      buildCheckedAt = Date.now() - 45_000; // busy: look again in ~15s
+      return;
+    }
+    buildReloading = true;
+    showToast('This dashboard was updated — reloading to the new version…');
+    setTimeout(() => location.reload(), 1200);
+  } catch {
+    // Offline, or the file could not be read: just try again on the next tick.
+  }
+}
+
+const OPERATOR_KEY = READ_ONLY ? 'mailer.reviewer' : 'mailer.operator';
+
+function operatorName() {
+  try {
+    return (localStorage.getItem(OPERATOR_KEY) || '').trim() || (READ_ONLY ? 'Reviewer' : 'Operator');
+  } catch {
+    return READ_ONLY ? 'Reviewer' : 'Operator';
+  }
+}
+
+function setOperatorName(name) {
+  const clean = String(name || '').replace(/[<>"]/g, '').trim().slice(0, 40) || (READ_ONLY ? 'Reviewer' : 'Operator');
+  try { localStorage.setItem(OPERATOR_KEY, clean); } catch {}
+  return clean;
+}
+
+// Every request says who is driving this browser, and whether it is the
+// read-only link. One patch instead of threading the value through every
+// fetch() call in this file. The server writes these into the shared feed.
+const nativeFetch = window.fetch.bind(window);
+window.fetch = function sharedFetch(input, init) {
+  const opts = init ? { ...init } : {};
+  try {
+    const headers = new Headers(opts.headers || {});
+    headers.set('X-Operator', encodeURIComponent(operatorName()));
+    if (READ_ONLY) headers.set('X-Viewer', '1');
+    opts.headers = headers;
+  } catch {}
+  return nativeFetch(input, opts);
+};
+
+const sharedUrlKey = (u) => String(u || '').trim().toLowerCase().replace(/\/+$/, '');
+
+function sharedMonthName() {
+  if (currentOverview && currentOverview.selectedMonth && currentOverview.selectedMonth.name) {
+    return currentOverview.selectedMonth.name;
+  }
+  return sharedState.activeMonth || null;
+}
+
+/** "September 26" for a raw sheet month header, when the server told us. */
+function monthLabelFor(name) {
+  const opts = (currentOverview && currentOverview.availableMonthOptions) || [];
+  const hit = opts.find((o) => o.name === name);
+  return (hit && hit.label) || name;
+}
+
+/**
+ * Tell the other browsers which sheet column is being reported on.
+ *
+ * The month is a shared choice: the reviewer link follows it, so the two people
+ * never sit on different months without noticing. The option value is the raw
+ * header, which is also what every API resolves a month by.
+ */
+function publishSharedMonth(month) {
+  if (READ_ONLY || !month) return;
+  // Already the recorded choice — nothing to tell anyone.
+  if (sharedState.activeMonth === month && sharedState.activeMonthChosen) return;
+  fetch('/api/mailer/month', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ month }),
+  })
+    .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+    .then((out) => {
+      if (!out || !out.ok) return;
+      sharedState.activeMonth = out.month;
+      sharedState.activeMonthChosen = true;
+    })
+    .catch((err) => console.warn('[shared] month switch not shared:', err.message));
+}
+
+/**
+ * Put this browser on the shared reporting month. Runs once after the first
+ * load — so a colleague opening the link lands on the operator's month instead
+ * of the rightmost sheet column — and again each time the operator changes it.
+ */
+function followSharedMonth(month, announce = false) {
+  if (!month) return;
+  const current = monthSelect ? monthSelect.value : '';
+  if (current === month) return;
+  generatedPreviews.clear();
+  selectedSites.clear();
+  if (batchStatusBanner) batchStatusBanner.classList.add('hidden');
+  updateActionButtons();
+  if (announce) showToast(`Reporting month changed to ${monthLabelFor(month)}.`);
+  loadOverview(month, selectedAccount);
+}
+
+// The shared month is adopted once, on the first load that has both the store's
+// answer and a rendered overview. After that the viewer is free to look at
+// another month locally until the operator moves again.
+let sharedMonthAdopted = false;
+function adoptSharedMonth() {
+  if (sharedMonthAdopted || !currentOverview) return;
+  // Nothing from the shared store yet — the next refresh tries again.
+  if (sharedState.activeMonthChosen === undefined) return;
+  sharedMonthAdopted = true;
+  // No pick has ever been made, so the dashboard stays on the newest column in
+  // the sheet (the server's default) instead of an old month with a bucket.
+  if (!sharedState.activeMonthChosen) return;
+  followSharedMonth(sharedState.activeMonth, false);
+}
+
+function sharedStatusFor(websiteUrl) {
+  const m = sharedMonthName();
+  const key = sharedUrlKey(websiteUrl);
+  if (!m || !sharedState.status[m]) return null;
+  return sharedState.status[m][key] || null;
+}
+
+function sharedPreviewFor(websiteUrl) {
+  const m = sharedMonthName();
+  const key = sharedUrlKey(websiteUrl);
+  if (!m || !sharedState.previews[m]) return null;
+  return sharedState.previews[m][key] || null;
+}
+
+/** Per-site badge for what the OTHER browser is doing right now. */
+function sharedBadgeFor(websiteUrl) {
+  const s = sharedStatusFor(websiteUrl);
+  if (!s || !s.state) return '';
+  const who = escapeHtml(s.by || 'Someone');
+  const detail = escapeHtml(s.detail || '');
+  if (s.state === 'sending') {
+    return `<span class="badge badge-sharing" title="${detail}"><span class="shared-pulse"></span>Sending${s.by ? ` by ${who}` : ''}</span>`;
+  }
+  if (s.state === 'sent') {
+    return `<span class="badge badge-shared-sent" title="${detail}">Sent${s.by ? ` by ${who}` : ''}</span>`;
+  }
+  if (s.state === 'skipped') {
+    return `<span class="badge badge-shared-skip" title="${detail}">Skipped</span>`;
+  }
+  if (s.state === 'failed') {
+    return `<span class="badge badge-shared-fail" title="${detail}">Failed</span>`;
+  }
+  if (s.state === 'dryrun') {
+    return `<span class="badge badge-shared-dry" title="${detail}">Dry run</span>`;
+  }
+  return '';
+}
+
+/** True on the reviewer link: refuse a mutating action before it reaches the server. */
+function blockIfReadOnly() {
+  if (!READ_ONLY) return false;
+  showToast('This is a read-only viewer link — sending is disabled.', 'error');
+  return true;
+}
+
+/** Pull this site's HTML from the shared store (the reviewer often has none locally). */
+async function fetchSharedPreview(websiteUrl) {
+  const m = sharedMonthName();
+  if (!m) return null;
+  const meta = sharedPreviewFor(websiteUrl);
+  if (!meta || !meta.hasHtml) return null;
+  try {
+    const res = await fetch(`/api/mailer/preview?month=${encodeURIComponent(m)}&websiteUrl=${encodeURIComponent(websiteUrl)}`);
+    if (!res.ok) return null;
+    const preview = await res.json();
+    if (!preview.baseHtml) preview.baseHtml = preview.html;
+    // Remember which revision of the shared copy this is, so a later broadcast
+    // can tell whether the report on screen is out of date.
+    preview.__sharedUpdatedAt = meta.updatedAt || null;
+    generatedPreviews.set(websiteUrl, preview);
+    return preview;
+  } catch {
+    return null;
+  }
+}
+
+/** Has this browser typed anything into the open report that is not saved yet? */
+function previewEditorIsDirty() {
+  if (!currentPreviewSite) return false;
+  const toText = (v) => (Array.isArray(v) ? v.join(', ') : (v || '')).trim();
+  const htmlNow = ((rawHtmlTextarea && rawHtmlTextarea.value) || '').trim();
+  return toText(editToInput && editToInput.value) !== toText(currentPreviewSite.contacts)
+    || ((editSubjectInput && editSubjectInput.value) || '').trim() !== (currentPreviewSite.subject || '').trim()
+    || (htmlNow !== '' && htmlNow !== (currentPreviewSite.html || '').trim());
+}
+
+/** Paint a preview object into the already-open modal, without reopening it. */
+function applyPreviewToModal(preview) {
+  currentPreviewSite = preview;
+  if (editSubjectInput) editSubjectInput.value = preview.subject || '';
+  if (editToInput) editToInput.value = Array.isArray(preview.contacts) ? preview.contacts.join(', ') : (preview.contacts || '');
+  if (rawHtmlTextarea) rawHtmlTextarea.value = preview.html || '';
+  if (previewIframe) previewIframe.srcdoc = preview.html || '';
+  if (modalEditedTag) modalEditedTag.classList.toggle('hidden', !preview.isCustomEdited);
+}
+
+/**
+ * Keep the open report in step with the shared copy.
+ *
+ * Whoever else changed this report — a colleague on the viewer link, or the
+ * operator in their other browser — the body on screen should follow, rather
+ * than making them close and reopen it. Never fires for this browser's own save,
+ * and never overwrites typing that has not been saved yet.
+ */
+async function refreshOpenPreviewFromShared() {
+  if (!currentPreviewSite || !currentPreviewSite.websiteUrl) return;
+
+  const url = currentPreviewSite.websiteUrl;
+  const meta = sharedPreviewFor(url);
+  if (!meta || !meta.hasHtml) return;
+  // Only act when the shared copy provably moved on. A preview written by an
+  // older build carries no revision stamp; with nothing to compare, a refresh
+  // could claim a change that never happened.
+  if (!meta.updatedAt) return;
+  if (currentPreviewSite.__sharedUpdatedAt === meta.updatedAt) return;
+
+  // This browser's own save, seen again through a poll. Adopt the new revision
+  // stamp and leave the object — and the merge bookkeeping it carries — alone.
+  if (localEditEcho.site === sharedUrlKey(url) && Date.now() < localEditEcho.until) {
+    currentPreviewSite.__sharedUpdatedAt = meta.updatedAt;
+    return;
+  }
+
+  if (previewEditorIsDirty()) {
+    const warnKey = `${sharedUrlKey(url)}:${meta.updatedAt}`;
+    if (lastStaleWarn !== warnKey) {
+      lastStaleWarn = warnKey;
+      showToast(`Someone updated ${url}, and you have unsaved edits here — reopen it to see theirs.`, 'error');
+    }
+    return;
+  }
+  lastStaleWarn = '';
+
+  const fresh = await fetchSharedPreview(url);
+  if (!fresh) return;
+  const toText = (v) => (Array.isArray(v) ? v.join(', ') : (v || '')).trim();
+  const changed = toText(fresh.contacts) !== toText(currentPreviewSite.contacts)
+    || (fresh.subject || '') !== (currentPreviewSite.subject || '')
+    || (fresh.html || '') !== (currentPreviewSite.html || '');
+  applyPreviewToModal(fresh);
+  // A newer revision stamp with an identical body is not news. Announce nothing
+  // rather than claim an update that would be invisible on screen.
+  if (!changed) return;
+  const who = meta.generatedBy && meta.generatedBy !== operatorName() ? `${meta.generatedBy} ` : 'Someone ';
+  showToast(`${who}updated this report — showing the latest version.`);
+}
+
+/**
+ * Make sure what actually goes out is what everyone last approved.
+ *
+ * A colleague on the viewer link can edit a report, and this browser would
+ * otherwise still hold its own earlier copy — so the send would quietly go out
+ * with the old body. Pull the shared copy whenever it is newer.
+ */
+async function hydratePreviewsFromShared(previews) {
+  for (const item of Array.isArray(previews) ? previews : []) {
+    if (!item || !item.websiteUrl) continue;
+    const meta = sharedPreviewFor(item.websiteUrl);
+    if (!meta || !meta.hasHtml || !meta.updatedAt) continue;
+    if (item.__sharedUpdatedAt === meta.updatedAt) continue;
+    const fresh = await fetchSharedPreview(item.websiteUrl);
+    if (!fresh) continue;
+    item.subject = fresh.subject;
+    item.contacts = fresh.contacts;
+    item.html = fresh.html;
+    item.__sharedUpdatedAt = fresh.__sharedUpdatedAt;
+  }
+}
+
+/**
+ * Fill the "share this link" field with the current public read-only address.
+ *
+ * The tunnel URL changes on every restart, including a watchdog restart, so
+ * this is refreshed on a timer instead of captured once at boot. With no public
+ * address the field stays visibly empty rather than offering a localhost link
+ * that would point a colleague at their own machine.
+ */
+async function refreshViewerLink() {
+  const input = document.getElementById('viewerLinkInput');
+  if (!input) return null;
+
+  const copyBtn = document.getElementById('sharedCopyLinkBtn');
+  const openBtn = document.getElementById('sharedOpenLinkBtn');
+  // If this page is already being served on the public host, that origin works.
+  const publicOrigin = /^https?:$/.test(location.protocol)
+    && !/^(localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname);
+
+  let base = null;
+  try {
+    const res = await fetch('/api/tunnel/status', { cache: 'no-store' });
+    const data = await res.json();
+    const url = data && data.url ? String(data.url) : '';
+    // Never hand out the API host: that is the address the tunnel asks, not the
+    // one it serves.
+    if (url && !/^https?:\/\/api\./i.test(url)) base = url.replace(/\/+$/, '');
+  } catch {
+    // Fall through to the page's own origin.
+  }
+  if (!base && publicOrigin) base = location.origin.replace(/\/+$/, '');
+
+  const link = base ? `${base}/index.html?view=1` : '';
+  if (input.value !== link) input.value = link;
+  input.classList.toggle('is-missing', !link);
+  input.placeholder = link ? 'Read-only link for your colleague' : 'No public link yet — the tunnel is down';
+  if (copyBtn) copyBtn.disabled = !link;
+  if (openBtn) openBtn.disabled = !link;
+  return link || null;
+}
+
+function timeAgoShort(iso) {
+  const t = Date.parse(iso);
+  if (!t) return '';
+  const secs = Math.max(0, Math.round((Date.now() - t) / 1000));
+  if (secs < 10) return 'just now';
+  if (secs < 60) return `${secs}s ago`;
+  const mins = Math.round(secs / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.round(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return new Date(t).toLocaleDateString();
+}
+
+function sharedActivityLine(item) {
+  if (!item) return '';
+  const who = item.by ? `${item.by} ` : '';
+  switch (item.kind) {
+    case 'send-start': return `${who}is sending ${item.site || 'a site'}`;
+    case 'send-ok': return `${item.site || 'a site'} sent`;
+    case 'send-skip': return `${item.site || 'a site'} skipped`;
+    case 'send-fail': return `${item.site || 'a site'} failed`;
+    case 'send-dry': return `${item.site || 'a site'} dry run`;
+    case 'previews': return `${who}generated ${item.count || 0} previews`;
+    case 'preview-edit': return `${who}edited the preview for ${item.site || 'a site'}`;
+    default: return item.detail || '';
+  }
+}
+
+function renderSharedFeed() {
+  const feed = document.getElementById('sharedFeed');
+  if (!feed) return;
+  const items = (sharedState.activity || []).slice(0, 40);
+  if (!items.length) {
+    feed.innerHTML = '<div class="shared-feed-empty">Nothing has happened yet. Generate previews or send a report and it will appear here.</div>';
+    return;
+  }
+  feed.innerHTML = items.map((a) => `
+    <div class="shared-feed-row shared-feed-${escapeHtml(a.kind || 'info')}">
+      <span class="shared-feed-time">${escapeHtml(timeAgoShort(a.at))}</span>
+      <span class="shared-feed-text">${escapeHtml(sharedActivityLine(a))}</span>
+    </div>
+  `).join('');
+}
+
+function renderSharedBar() {
+  const dot = document.getElementById('sharedDot');
+  const label = document.getElementById('sharedLabel');
+  const viewers = document.getElementById('sharedViewers');
+  const lastEl = document.getElementById('sharedLastActivity');
+  if (!label) return;
+
+  const map = {
+    live: ['live', 'Live shared view'],
+    polling: ['connecting', 'Auto-refreshing'],
+    connecting: ['connecting', 'Connecting to shared view...'],
+    reconnecting: ['connecting', 'Reconnecting...'],
+    offline: ['offline', 'Shared view offline'],
+    unsupported: ['offline', 'Auto-refreshing (live stream unsupported)'],
+  };
+  // A dead SSE stream does not mean stale data: the 15s poll still lands. Say
+  // so, otherwise a red dot next to obviously-fresh content reads as broken.
+  const freshHttp = sharedLastUpdate && Date.now() - sharedLastUpdate < 45_000;
+  let connKey = sharedConnection;
+  if (connKey !== 'live' && freshHttp) connKey = 'polling';
+  if (connKey === 'unsupported' && freshHttp) connKey = 'polling';
+  const state = map[connKey] || map.connecting;
+  if (dot) dot.className = `shared-dot ${state[0]}`;
+  label.textContent = state[1];
+
+  const updated = document.getElementById('sharedUpdated');
+  if (updated) {
+    if (!sharedLastUpdate) {
+      updated.textContent = '';
+    } else {
+      const ago = Math.max(0, Math.round((Date.now() - sharedLastUpdate) / 1000));
+      updated.textContent = `updated ${ago < 10 ? 'just now' : `${timeAgoShort(new Date(sharedLastUpdate).toISOString())}`}`;
+      updated.classList.toggle('stale', ago > 60);
+      updated.title = `Shared view last refreshed at ${new Date(sharedLastUpdate).toLocaleTimeString()}`
+        + (connKey === 'live' ? ' (live stream)' : ' (auto-refresh every 15s)');
+    }
+  }
+
+  if (viewers) {
+    const n = Number(sharedState.viewers) || 0;
+    viewers.textContent = n > 1 ? `${n} watching` : (n === 1 ? '1 watching' : '');
+  }
+
+  const last = (sharedState.activity || [])[0];
+  if (lastEl) {
+    lastEl.textContent = last ? `${timeAgoShort(last.at)} — ${sharedActivityLine(last)}` : 'No activity yet';
+    lastEl.title = last ? (last.detail || '') : '';
+  }
+
+  const feed = document.getElementById('sharedFeed');
+  if (feed && !feed.classList.contains('hidden')) renderSharedFeed();
+}
+
+function scheduleSharedRender() {
+  clearTimeout(sharedRenderTimer);
+  sharedRenderTimer = setTimeout(() => {
+    renderSharedBar();
+    if (currentOverview) {
+      renderSitesTable();
+      renderStats();
+    }
+  }, 120);
+}
+
+function scheduleSharedRefresh() {
+  clearTimeout(sharedRefreshTimer);
+  sharedRefreshTimer = setTimeout(refreshSharedState, 250);
+}
+
+async function refreshSharedState() {
+  try {
+    const res = await fetch('/api/mailer/state', { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    sharedState = {
+      ...sharedState,
+      ...data,
+      previews: data.previews || {},
+      status: data.status || {},
+      activity: data.activity || [],
+    };
+    sharedLastUpdate = Date.now();
+    if (sharedConnection !== 'live' && sharedES && sharedES.readyState === EventSource.OPEN) {
+      sharedConnection = 'live';
+    }
+    renderSharedBar();
+    if (currentOverview) {
+      renderSitesTable();
+      renderStats();
+    }
+    // Deliberately last: the open report can only be brought in line with the
+    // shared copy once the new revision stamp has actually been fetched. Doing
+    // it earlier means comparing against the stale stamp and giving up.
+    refreshOpenPreviewFromShared();
+    // A browser that started with no sheet data yet still has to land on the
+    // month the operator is reporting on.
+    adoptSharedMonth();
+    // Also confirm this tab is still running the current build.
+    checkForNewBuild();
+  } catch (err) {
+    console.warn('[shared] state load failed:', err.message);
+    if (sharedConnection === 'live') sharedConnection = 'reconnecting';
+    renderSharedBar();
+  }
+}
+
+function handleSharedEvent(msg) {
+  if (!msg || !msg.type) return;
+
+  if (msg.type === 'hello') {
+    sharedConnection = 'live';
+    if (typeof msg.viewers === 'number') sharedState.viewers = msg.viewers;
+    renderSharedBar();
+    return;
+  }
+
+  if (msg.type === 'viewers') {
+    sharedState.viewers = Number(msg.viewers) || 0;
+    if (Array.isArray(msg.people)) sharedState.people = msg.people;
+    renderSharedBar();
+    return;
+  }
+
+  if (msg.type === 'send' && msg.month && msg.websiteUrl) {
+    if (!sharedState.status[msg.month]) sharedState.status[msg.month] = {};
+    sharedState.status[msg.month][sharedUrlKey(msg.websiteUrl)] = msg.status;
+    if (msg.activity) {
+      sharedState.activity = [msg.activity, ...(sharedState.activity || []).filter((a) => a.id !== msg.activity.id)].slice(0, 80);
+    }
+    scheduleSharedRender();
+    return;
+  }
+
+  if (msg.type === 'status-cleared' && msg.month && msg.websiteUrl) {
+    if (sharedState.status[msg.month]) delete sharedState.status[msg.month][sharedUrlKey(msg.websiteUrl)];
+    scheduleSharedRender();
+    return;
+  }
+
+  if (msg.type === 'reset') {
+    scheduleSharedRefresh();
+    return;
+  }
+
+  if (msg.type === 'month' && msg.month) {
+    // The operator moved the shared reporting month; everyone follows. A change
+    // this browser made itself is already on screen, and followSharedMonth()
+    // ignores it because the select already holds that value.
+    sharedState.activeMonth = msg.month;
+    followSharedMonth(msg.month, true);
+    return;
+  }
+
+  if (msg.type === 'previews') {
+    // Someone regenerated the month. Every cached copy this browser holds is now
+    // potentially out of date, and the open report must follow too. Skipped for
+    // the tab that just ran the generate: its cache IS the freshly built set,
+    // and clearing it would leave nothing to send.
+    if (Date.now() > localGenerateEcho) generatedPreviews.clear();
+    refreshSharedState();
+    return;
+  }
+
+  if (msg.type === 'preview') {
+    const key = sharedUrlKey(msg.websiteUrl);
+    // This browser's own save echoes back on the same stream. Ignore it, or the
+    // preview that was just saved would be thrown away a moment later.
+    if (localEditEcho.site && localEditEcho.site === key && Date.now() < localEditEcho.until) {
+      localEditEcho = { site: null, until: 0 };
+      return;
+    }
+    // Drop the cached copy for EVERY browser, not just the one with the modal
+    // open. This per-browser cache is what openPreviewModal reads first, which
+    // is exactly why the "Edited" badge appeared instantly while reopening the
+    // report still showed the old body. refreshSharedState() then re-fetches the
+    // metadata and, as its final step, pulls any open report onto the new
+    // revision — the metadata has to arrive before that comparison can be made.
+    generatedPreviews.delete(msg.websiteUrl);
+    refreshSharedState();
+    return;
+  }
+}
+
+function connectSharedEvents() {
+  if (!window.EventSource) {
+    sharedConnection = 'unsupported';
+    renderSharedBar();
+    return;
+  }
+  try { if (sharedES) sharedES.close(); } catch {}
+  const qs = new URLSearchParams({ name: operatorName() });
+  if (READ_ONLY) qs.set('viewer', '1');
+  const es = new EventSource(`/api/mailer/events?${qs.toString()}`);
+  sharedES = es;
+  sharedConnection = 'connecting';
+  renderSharedBar();
+
+  es.onopen = () => {
+    sharedConnection = 'live';
+    renderSharedBar();
+    // Catch anything that happened between the initial fetch and this connect.
+    scheduleSharedRefresh();
+  };
+  es.onmessage = (ev) => {
+    let msg = null;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    handleSharedEvent(msg);
+  };
+  es.onerror = () => {
+    sharedConnection = es.readyState === EventSource.CLOSED ? 'offline' : 'reconnecting';
+    renderSharedBar();
+  };
+}
+
+function applyReadOnlyMode() {
+  if (!READ_ONLY) return;
+  document.body.classList.add('read-only');
+  const banner = document.getElementById('readOnlyBanner');
+  if (banner) banner.classList.remove('hidden');
+  const label = document.getElementById('operatorLabel');
+  if (label) label.textContent = 'You are:';
+  // The send buttons are gone, so "Ready to send" would be a lie.
+  const status = document.getElementById('modalStatusText');
+  if (status) status.textContent = 'Editing only — the operator sends';
+}
+
+function bootSharedView() {
+  applyReadOnlyMode();
+
+  const input = document.getElementById('operatorNameInput');
+  if (input) {
+    input.value = operatorName();
+    const save = () => {
+      const name = setOperatorName(input.value);
+      input.value = name;
+      showToast(`You are "${name}" in the shared view.`);
+      connectSharedEvents();
+    };
+    input.addEventListener('change', save);
+    input.addEventListener('blur', () => { if (input.value.trim() !== operatorName()) save(); });
+  }
+
+  const toggle = document.getElementById('sharedFeedToggle');
+  const feed = document.getElementById('sharedFeed');
+  if (toggle && feed) {
+    toggle.addEventListener('click', () => {
+      const willShow = feed.classList.contains('hidden');
+      feed.classList.toggle('hidden', !willShow);
+      toggle.textContent = willShow ? 'Hide activity' : 'Activity';
+      if (willShow) renderSharedFeed();
+    });
+  }
+
+  const copyBtn = document.getElementById('sharedCopyLinkBtn');
+  const openBtn = document.getElementById('sharedOpenLinkBtn');
+  const viewerLinkInput = document.getElementById('viewerLinkInput');
+
+  if (!READ_ONLY) {
+    if (copyBtn) {
+      copyBtn.addEventListener('click', async () => {
+        const link = viewerLinkInput ? viewerLinkInput.value.trim() : '';
+        if (!link) {
+          showToast('No public link yet — the tunnel is down. Copy again once it is back.', 'error');
+          return;
+        }
+        const restore = () => { copyBtn.textContent = 'Copy link'; };
+        try {
+          await navigator.clipboard.writeText(link);
+          copyBtn.textContent = 'Copied!';
+          setTimeout(restore, 2500);
+          showToast('Viewer link copied — send it to your colleague.');
+        } catch {
+          // Clipboard blocked (insecure origin or denied permission): the field
+          // is selectable, so hand the link over instead of losing it.
+          if (viewerLinkInput) { viewerLinkInput.focus(); viewerLinkInput.select(); }
+          window.prompt('Send this read-only link to your colleague:', link);
+        }
+      });
+    }
+
+    if (openBtn) {
+      openBtn.addEventListener('click', () => {
+        const link = viewerLinkInput ? viewerLinkInput.value.trim() : '';
+        if (!link) {
+          showToast('No public link yet — the tunnel is down.', 'error');
+          return;
+        }
+        window.open(link, '_blank', 'noopener');
+      });
+    }
+
+    refreshViewerLink();
+    // The tunnel URL changes on every restart, so keep the field honest.
+    setInterval(refreshViewerLink, 30_000);
+  }
+
+  refreshSharedState();
+  connectSharedEvents();
+
+  // EventSource reconnects by itself; this only rescues a permanently CLOSED
+  // stream (e.g. the server was down when the tab opened).
+  setInterval(() => {
+    if (sharedES && sharedES.readyState === EventSource.CLOSED) connectSharedEvents();
+  }, 60_000);
+
+  // The stream is the fast path, but a tunnel can drop it without ever firing
+  // 'close' — a buffering proxy is enough. This poll is the guarantee: even
+  // with a dead stream the viewer sees new previews, sends and resets within
+  // seconds, and the report they open is the current one.
+  setInterval(() => {
+    if (document.hidden) return;
+    refreshSharedState();
+  }, 15_000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) refreshSharedState();
+  });
+
+  // Keeps "updated just now / 2m ago" honest between refreshes.
+  setInterval(renderSharedBar, 5_000);
+}
+
+
+// --- Single-flight send latch -------------------------------------------
+// One bulk send at a time, whichever button started it. The server refuses
+// repeats as well; this stops the UI from even starting a second run while the
+// first is still working, and disables the send buttons while it does.
+let sendLock = false;
+let sendLockSafety = null;
+
+function acquireSendLock() {
+  if (sendLock) {
+    showToast('A send is already running — finish or cancel it first.', 'error');
+    return false;
+  }
+  sendLock = true;
+  // Safety net: never leave the button wedged if a handler throws.
+  clearTimeout(sendLockSafety);
+  sendLockSafety = setTimeout(() => { sendLock = false; }, 30 * 60 * 1000);
+  return true;
+}
+
+function releaseSendLock() {
+  sendLock = false;
+  clearTimeout(sendLockSafety);
+}
+
 
 // DOM Elements
 const workspaceSelect = document.getElementById('workspaceSelect');
@@ -79,6 +840,21 @@ const previewIframe = document.getElementById('previewIframe');
 const rawHtmlTextarea = document.getElementById('rawHtmlTextarea');
 const modalSaveCustomBtn = document.getElementById('modalSaveCustomBtn');
 const modalSendSingleBtn = document.getElementById('modalSendSingleBtn');
+const modalSendConfirmBar = document.getElementById('modalSendConfirmBar');
+const modalSendConfirmLabel = document.getElementById('modalSendConfirmLabel');
+const modalSendConfirmInput = document.getElementById('modalSendConfirmInput');
+const modalSendConfirmGoBtn = document.getElementById('modalSendConfirmGoBtn');
+const modalSendCancelBtn = document.getElementById('modalSendCancelBtn');
+const typedConfirmModal = document.getElementById('typedConfirmModal');
+const typedConfirmTitle = document.getElementById('typedConfirmTitle');
+const typedConfirmMessage = document.getElementById('typedConfirmMessage');
+const typedConfirmList = document.getElementById('typedConfirmList');
+const typedConfirmInput = document.getElementById('typedConfirmInput');
+const typedConfirmGoBtn = document.getElementById('typedConfirmGoBtn');
+const typedConfirmCancelBtn = document.getElementById('typedConfirmCancelBtn');
+const closeTypedConfirmBtn = document.getElementById('closeTypedConfirmBtn');
+/** Validated single-send payload waiting for the typed confirmation. */
+let pendingSingleSend = null;
 
 // Batch Modal Elements
 const batchModal = document.getElementById('batchModal');
@@ -92,6 +868,7 @@ const batchCountConfirm = document.getElementById('batchCountConfirm');
 const batchMonthConfirm = document.getElementById('batchMonthConfirm');
 const batchAccountBreakdown = document.getElementById('batchAccountBreakdown');
 const batchDryRunCheckbox = document.getElementById('batchDryRunCheckbox');
+const batchConfirmInput = document.getElementById('batchConfirmInput');
 const batchProgressBar = document.getElementById('batchProgressBar');
 const batchProgressText = document.getElementById('batchProgressText');
 const batchProgressPercent = document.getElementById('batchProgressPercent');
@@ -114,6 +891,8 @@ const refreshClickUpBtn = document.getElementById('refreshClickUpBtn');
 const cuTaskId = document.getElementById('cuTaskId');
 const cuTaskExternalLink = document.getElementById('cuTaskExternalLink');
 const cuLiveStatusPill = document.getElementById('cuLiveStatusPill');
+const cuTargetStatusPill = document.getElementById('cuTargetStatusPill');
+const cuStatusArrow = document.getElementById('cuStatusArrow');
 const cuAmName = document.getElementById('cuAmName');
 const cuAmResolvedBadge = document.getElementById('cuAmResolvedBadge');
 const cuSafetyGuardBadge = document.getElementById('cuSafetyGuardBadge');
@@ -142,6 +921,15 @@ const cuPreviewReadyBadge = document.getElementById('cuPreviewReadyBadge');
 const cuSendAllClickUpBtn = document.getElementById('cuSendAllClickUpBtn');
 const cuSendSelectedClickUpBtn = document.getElementById('cuSendSelectedClickUpBtn');
 const cuSyncSelectedCount = document.getElementById('cuSyncSelectedCount');
+
+// Two orphaned handler blocks near the end of this file still reference these
+// names, but the buttons they describe no longer exist: "Send All to ClickUp"
+// and "Send Selected" are both wired through cuSendAllClickUpBtn /
+// cuSendSelectedClickUpBtn above (they open the preview modal). Without these
+// declarations the script dies at that point with a ReferenceError, which
+// silently killed EVERY handler defined after it — including bootSharedView().
+const cuSyncSelectedBtn = null;
+const cuSyncAllBtn = null;
 const cuModeBtns = document.querySelectorAll('.cu-mode-btn');
 // ClickUp Bulk Preview Modal Elements
 const cuBulkPreviewModal = document.getElementById('cuBulkPreviewModal');
@@ -156,6 +944,7 @@ const cuBulkPreviewCount = document.getElementById('cuBulkPreviewCount');
 const cuBulkReadyCount = document.getElementById('cuBulkReadyCount');
 const cuBulkWarningCount = document.getElementById('cuBulkWarningCount');
 const cuBulkNoTaskCount = document.getElementById('cuBulkNoTaskCount');
+const cuBulkSkippedCount = document.getElementById('cuBulkSkippedCount');
 const cuBulkSelectAll = document.getElementById('cuBulkSelectAll');
 const cuBulkSendModeTag = document.getElementById('cuBulkSendModeTag');
 const cuBulkDryRunTag = document.getElementById('cuBulkDryRunTag');
@@ -269,6 +1058,64 @@ function showToast(message, type = 'success') {
   }, 4000);
 }
 
+// --- Button busy state -------------------------------------------------------
+//
+// Generating, sending and ClickUp syncs wait on the network for seconds to
+// minutes. A button that just stops responding reads as broken, so every
+// handler that waits runs through busyClick(): the label becomes a spinner
+// until the handler settles, then the original markup comes back.
+
+const buttonIdleState = new WeakMap();
+
+/** Show a spinner (and optional label) on a button. Returns a restore function. */
+function setButtonBusy(btn, label) {
+  if (!btn) return () => {};
+  if (!buttonIdleState.has(btn)) {
+    buttonIdleState.set(btn, { html: btn.innerHTML, disabled: btn.disabled });
+  }
+  btn.classList.add('is-busy');
+  btn.disabled = true;
+  btn.setAttribute('aria-busy', 'true');
+  const text = label ? ` <span class="btn-busy-text">${escapeHtml(label)}</span>` : '';
+  btn.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span>${text}`;
+  return function restoreButtonBusy() {
+    const idle = buttonIdleState.get(btn);
+    if (!idle) return;
+    buttonIdleState.delete(btn);
+    btn.classList.remove('is-busy');
+    btn.removeAttribute('aria-busy');
+    btn.innerHTML = idle.html;
+    btn.disabled = idle.disabled;
+    // Send buttons work out their enabled state from what is generated and
+    // sent, so let that logic win over the snapshot restored above.
+    try {
+      if (typeof updateActionButtons === 'function') updateActionButtons();
+    } catch (_) { /* ignore */ }
+  };
+}
+
+/**
+ * Register a click handler that keeps the button busy until it settles.
+ * Pass an empty label for icon-only buttons so just the spinner shows.
+ */
+function busyClick(btn, label, handler) {
+  if (!btn) return;
+  btn.addEventListener('click', async (event) => {
+    if (btn.dataset.busyClick === '1') return; // ignore clicks while running
+    btn.dataset.busyClick = '1';
+    const restore = setButtonBusy(btn, label);
+    try {
+      await handler(event);
+    } catch (err) {
+      console.error('[busyClick]', err);
+      showToast('Action failed: ' + ((err && err.message) || err), 'error');
+    } finally {
+      delete btn.dataset.busyClick;
+      restore();
+    }
+  });
+}
+
 // --- Fetch Overview Data ---
 async function loadOverview(month = null, account = null) {
   try {
@@ -291,11 +1138,12 @@ async function loadOverview(month = null, account = null) {
     const qs = params.toString() ? `?${params.toString()}` : '';
     const res = await fetch(`/api/overview${qs}`);
     if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Failed to fetch overview');
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `Failed to fetch overview (HTTP ${res.status})`);
     }
 
-    currentOverview = await res.json();
+    currentOverview = await res.json().catch(() => null);
+    if (!currentOverview) throw new Error('The overview response was not usable data. Try again in a few seconds.');
     // The sheet changed: the operator directory ("View All AMs") must follow, so
     // next time it opens it refetches from the freshly-read master tabs.
     cachedAccountManagers = null;
@@ -304,6 +1152,8 @@ async function loadOverview(month = null, account = null) {
     updateActionButtons();
     renderStats();
     renderSitesTable();
+    // The dropdown now exists, so this browser can take the operator's month.
+    adoptSharedMonth();
   } catch (err) {
     console.error('Error loading overview:', err);
     showToast(`Error loading data: ${err.message}`, 'error');
@@ -340,15 +1190,34 @@ function populateMonthSelect() {
   if (!currentOverview) return;
   monthSelect.innerHTML = '';
 
-  for (const m of currentOverview.availableMonths) {
+  // Labels come from the server (month + year, "September 26"). The option's
+  // value stays the raw sheet header, because that is what the API resolves a
+  // month by — this master tab holds two September columns a year apart, and
+  // the dropdown has to be able to tell them apart as well.
+  const labelled = Array.isArray(currentOverview.availableMonthOptions)
+    ? currentOverview.availableMonthOptions
+    : [];
+  const months = labelled.length
+    ? labelled
+    : (currentOverview.availableMonths || []).map((m) => ({ name: m, label: m }));
+
+  const labelCounts = {};
+  for (const m of months) labelCounts[m.label] = (labelCounts[m.label] || 0) + 1;
+
+  const selected = (currentOverview.selectedMonth && currentOverview.selectedMonth.name) || '';
+  for (const m of months) {
     const opt = document.createElement('option');
-    opt.value = m;
-    opt.textContent = m;
-    if (m === currentOverview.selectedMonth.name) {
-      opt.selected = true;
-    }
+    opt.value = m.name;
+    // Two workspaces can hold the same month under different headers ("July 16"
+    // in one, "July 24" in the other). Say which is which only when it matters.
+    opt.textContent = labelCounts[m.label] > 1 && m.account
+      ? `${m.label} — ${m.account}`
+      : m.label;
+    opt.title = m.name;
+    opt.selected = (m.name === selected);
     monthSelect.appendChild(opt);
   }
+  if (selected) monthSelect.value = selected;
 }
 
 function getSentCount() {
@@ -356,7 +1225,12 @@ function getSentCount() {
 }
 
 function isSiteSent(websiteUrl) {
-  return sentHistory.some(h => h.websiteUrl.toLowerCase() === websiteUrl.toLowerCase() && h.status === 'sent');
+  if (sentHistory.some(h => h.websiteUrl.toLowerCase() === websiteUrl.toLowerCase() && h.status === 'sent')) return true;
+  // A send from the other browser is recorded server-side. Without this check a
+  // colleague would still see the site as unsent and try to send it again —
+  // the server would refuse it, but the list would be lying to them.
+  const shared = sharedStatusFor(websiteUrl);
+  return Boolean(shared && shared.state === 'sent');
 }
 
 function getUnsentReadyCount() {
@@ -481,6 +1355,8 @@ function renderSitesTable() {
     .map((site) => {
       const isSent = isSiteSent(site.websiteUrl);
       const preview = generatedPreviews.get(site.websiteUrl);
+      const sharedPreview = sharedPreviewFor(site.websiteUrl);
+      const sharedBadge = sharedBadgeFor(site.websiteUrl);
       const isSelected = selectedSites.has(site.websiteUrl);
 
       let statusBadge = `<span class="badge badge-inactive">Inactive</span>`;
@@ -498,7 +1374,7 @@ function renderSitesTable() {
         statusBadge = `<span class="badge badge-no_tab">No Tab</span>`;
       }
 
-      const editedBadge = preview && preview.isCustomEdited
+      const editedBadge = (preview && preview.isCustomEdited) || (sharedPreview && sharedPreview.isCustomEdited)
         ? `<span class="tag tag-edited" title="Custom edits saved">✏️ Edited</span>`
         : '';
 
@@ -549,7 +1425,7 @@ function renderSitesTable() {
             </div>
             ${site.company ? `<div class="site-company">${escapeHtml(site.company)}</div>` : ''}
           </td>
-          <td class="col-status">${statusBadge}</td>
+          <td class="col-status">${statusBadge}${sharedBadge ? `<div class="shared-badge-row">${sharedBadge}</div>` : ''}</td>
           <td class="col-month">${monthStatusDisplay}</td>
           <td class="col-contacts">
             <div class="contacts-wrapper">
@@ -579,7 +1455,7 @@ function renderSitesTable() {
                 <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
                 <circle cx="12" cy="12" r="3"></circle>
               </svg>
-              ${preview ? 'Review' : 'Preview'}
+              ${(preview || sharedPreview) ? 'Review' : 'Preview'}
             </button>
           </td>
         </tr>
@@ -641,6 +1517,8 @@ clearSelectionBtn.addEventListener('click', () => {
 async function openPreviewModal(websiteUrl, account = null) {
   try {
     currentPreviewSite = null;
+    // A half-typed confirmation from the previous site must not survive.
+    disarmSingleSend();
     modalSiteTitle.textContent = `Loading Preview for ${websiteUrl}...`;
     modalTabTag.textContent = 'Matching tab...';
     modalPremiumTag.classList.add('hidden');
@@ -657,14 +1535,28 @@ async function openPreviewModal(websiteUrl, account = null) {
 
     let previewData = generatedPreviews.get(websiteUrl);
 
+    // The reviewer link never generated anything itself: take the operator's
+    // published preview (including any hand edit) before falling back to Sheets.
+    if (!previewData) {
+      previewData = await fetchSharedPreview(websiteUrl);
+    }
+
     if (!previewData) {
       const acctParam = account ? `&account=${encodeURIComponent(account)}` : '';
-      const res = await fetch(`/api/preview?websiteUrl=${encodeURIComponent(websiteUrl)}&month=${encodeURIComponent(currentOverview.selectedMonth.name)}${acctParam}`);
+      const monthName = (currentOverview && currentOverview.selectedMonth && currentOverview.selectedMonth.name)
+        || sharedMonthName() || '';
+      const res = await fetch(`/api/preview?websiteUrl=${encodeURIComponent(websiteUrl)}&month=${encodeURIComponent(monthName)}${acctParam}`);
       if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || 'Failed to generate preview');
+        // The tunnel answers with an HTML error page (502/504) while the server
+        // restarts, so res.json() would throw "Unexpected token '<'" and hide
+        // the real cause behind a JSON parse message.
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || `Could not load this preview (HTTP ${res.status}). If the dashboard was just restarted, wait a few seconds and try again.`);
       }
-      previewData = await res.json();
+      previewData = await res.json().catch(() => null);
+      if (!previewData || typeof previewData !== 'object') {
+        throw new Error('The preview response was not usable data. Try again in a few seconds.');
+      }
       previewData.isCustomEdited = false;
       previewData.baseHtml = previewData.html; // store original for smart merge on refresh
       generatedPreviews.set(websiteUrl, previewData);
@@ -785,13 +1677,70 @@ modalSaveCustomBtn.addEventListener('click', () => {
   }
 
   generatedPreviews.set(currentPreviewSite.websiteUrl, currentPreviewSite);
+  // Repaint the preview with what was just saved. Without this the pane keeps
+  // showing the pre-save body until the user switches tabs or hits Apply HTML,
+  // which reads as "my edit was not saved".
+  if (previewIframe) previewIframe.srcdoc = html;
   modalEditedTag.classList.remove('hidden');
-  showToast('Custom changes saved! Will be re-applied automatically after refresh.');
+  if (READ_ONLY) {
+    showToast('Changes saved and shared with the operator. Sending stays with the operator.');
+  } else {
+    showToast('Custom changes saved! Will be re-applied automatically after refresh.');
+  }
   renderSitesTable();
+
+  // Publish the edit so everyone sees the same body: the operator's other
+  // browser, and the colleague on the viewer link. The shared store keeps the
+  // latest edited copy per site; the save is attributed to whoever made it.
+  // The viewer link may save an edit too — it just may not send mail.
+  const editMonth = (currentOverview && currentOverview.selectedMonth && currentOverview.selectedMonth.name)
+    || sharedMonthName() || null;
+  // Mark the echo so this browser ignores the broadcast of its own save.
+  localEditEcho = { site: sharedUrlKey(currentPreviewSite.websiteUrl), until: Date.now() + 15_000 };
+  fetch('/api/mailer/previews', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ month: editMonth, preview: currentPreviewSite }),
+  }).then(async (res) => {
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `HTTP ${res.status}`);
+    }
+  }).catch((err) => {
+    // A silent warning here would mean "saved" with nothing shared: say so.
+    console.warn('[shared] preview publish failed:', err.message);
+    showToast(`Saved locally, but the edit was NOT shared: ${err.message}`, 'error');
+  });
 });
 
 // --- Send Single Email from Modal ---
-modalSendSingleBtn.addEventListener('click', async () => {
+//
+// TWO-STEP SEND. Clicking "Send Email + ClickUp" only validates and ARMS the
+// send: it opens the confirmation strip below the footer and stops there.
+// Nothing leaves the browser until the operator types SEND (which unlocks
+// "Confirm & Send") and presses it.
+//
+// The old browser window.confirm() popup is gone: a stray Enter could dismiss
+// it, and browsers that block repeated dialogs suppress it entirely — neither
+// is an acceptable gate in front of an email to a real client.
+const SEND_CONFIRM_WORD = 'SEND';
+
+function updateSingleConfirmGate() {
+  const typedOk = modalSendConfirmInput
+    ? modalSendConfirmInput.value.trim().toUpperCase() === SEND_CONFIRM_WORD
+    : false;
+  if (modalSendConfirmGoBtn) modalSendConfirmGoBtn.disabled = !typedOk;
+}
+
+function disarmSingleSend() {
+  pendingSingleSend = null;
+  if (modalSendConfirmInput) modalSendConfirmInput.value = '';
+  if (modalSendConfirmGoBtn) modalSendConfirmGoBtn.disabled = true;
+  if (modalSendConfirmBar) modalSendConfirmBar.classList.add('hidden');
+}
+
+modalSendSingleBtn.addEventListener('click', () => {
+  if (blockIfReadOnly()) return;
   if (!currentPreviewSite) return;
 
   const toRecipients = editToInput.value.split(',').map((e) => e.trim()).filter(Boolean);
@@ -816,16 +1765,49 @@ modalSendSingleBtn.addEventListener('click', async () => {
     return;
   }
 
-  if (toRecipients.length === 0) {
-    alert('Please enter at least one valid recipient email.');
-    return;
-  }
+  // Arm, do not send. The payload is held until the word is typed.
+  pendingSingleSend = { toRecipients, subject, html, acct, fromEmailDisplay, doClickUp };
 
-  const actionDesc = doClickUp ? 'send this report AND update ClickUp task to Closed' : 'send this report';
-  if (!confirm(`Are you sure you want to ${actionDesc} via ${acct} (${fromEmailDisplay}) to ${toRecipients.join(', ')}?`)) {
-    return;
+  if (modalSendConfirmInput) modalSendConfirmInput.value = '';
+  if (modalSendConfirmGoBtn) modalSendConfirmGoBtn.disabled = true;
+  if (modalSendConfirmLabel) {
+    modalSendConfirmLabel.innerHTML =
+      `Type <strong>${SEND_CONFIRM_WORD}</strong> to confirm — ` +
+      (doClickUp ? 'emails the client and closes the ClickUp task' : 'emails the client') +
+      ` via <strong>${escapeHtml(acct)}</strong> to <strong>${escapeHtml(toRecipients.join(', '))}</strong>`;
   }
+  if (modalSendConfirmBar) {
+    modalSendConfirmBar.classList.remove('hidden');
+    if (modalSendConfirmInput) modalSendConfirmInput.focus();
+  }
+});
 
+if (modalSendConfirmInput) {
+  modalSendConfirmInput.addEventListener('input', updateSingleConfirmGate);
+  modalSendConfirmInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && modalSendConfirmGoBtn && !modalSendConfirmGoBtn.disabled) {
+      e.preventDefault();
+      modalSendConfirmGoBtn.click();
+    } else if (e.key === 'Escape') {
+      disarmSingleSend();
+    }
+  });
+}
+
+if (modalSendCancelBtn) modalSendCancelBtn.addEventListener('click', disarmSingleSend);
+
+if (modalSendConfirmGoBtn) {
+  modalSendConfirmGoBtn.addEventListener('click', async () => {
+    const job = pendingSingleSend;
+    if (!job) return;
+    disarmSingleSend();
+    await performSingleSend(job);
+  });
+}
+
+/** The real send, reached only after the typed confirmation. */
+async function performSingleSend({ toRecipients, subject, html, acct, fromEmailDisplay, doClickUp }) {
+  if (blockIfReadOnly()) return;
   modalSendSingleBtn.disabled = true;
   if (modalSendBtnLabel) modalSendBtnLabel.textContent = 'Processing...';
   if (modalSyncClickUpOnlyBtn) modalSyncClickUpOnlyBtn.disabled = true;
@@ -885,6 +1867,12 @@ modalSendSingleBtn.addEventListener('click', async () => {
       showToast(`✅ Email sent to ${toRecipients.join(', ')}! (ClickUp dry-run simulated for task #${data.clickup.taskId})`);
     } else if (data.clickup && data.clickup.success) {
       showToast(`✅ Email sent and ClickUp task #${data.clickup.taskId} closed!`);
+    } else if (data.clickup && data.clickup.error) {
+      // The email went out but ClickUp did NOT close - say so instead of a
+      // green "sent" toast that hides it.
+      showToast(`⚠️ Email sent, but ClickUp was NOT closed: ${data.clickup.error}`, 'error');
+    } else if (data.clickup && data.clickup.skipped) {
+      showToast(`✅ Email sent. ClickUp left alone: ${data.clickup.reason || 'not in progress'}`, 'error');
     } else {
       showToast(`✅ Email successfully sent via ${acct} to ${toRecipients.join(', ')}!`);
     }
@@ -915,7 +1903,7 @@ modalSendSingleBtn.addEventListener('click', async () => {
     if (modalSyncClickUpOnlyBtn) modalSyncClickUpOnlyBtn.disabled = false;
     updateSendActionButtons();
   }
-});
+}
 
 // --- ClickUp Task Preview Loader ---
 async function loadClickUpTaskPreview({ timeTrackUrl, websiteUrl, accountManager, month }) {
@@ -979,6 +1967,10 @@ async function loadClickUpTaskPreview({ timeTrackUrl, websiteUrl, accountManager
     } else if (data.statusBadge === 'warning') {
       safeClass(clickupTaskStatusBadge, 'cu-badge cu-badge-pending');
       safeText(clickupTaskStatusBadge, '⚠ Token / API Warning');
+    } else if (data.statusBadge === 'not_in_progress') {
+      // Not "in progress" => the sync will skip it. Never advertise "Ready".
+      safeClass(clickupTaskStatusBadge, 'cu-badge cu-badge-pending');
+      safeText(clickupTaskStatusBadge, '⏭ Will Be Left Alone');
     } else if (data.autoCloseEnabled) {
       safeClass(clickupTaskStatusBadge, 'cu-badge cu-badge-ready');
       safeText(clickupTaskStatusBadge, '● Ready (Live)');
@@ -998,6 +1990,22 @@ async function loadClickUpTaskPreview({ timeTrackUrl, websiteUrl, accountManager
     } else {
       safeClass(cuLiveStatusPill, 'cu-status-pill');
       if (cuLiveStatusPill) cuLiveStatusPill.style.opacity = '1';
+    }
+
+    // Target pill: only ever show "→ Closed" when the task is actually going to
+    // be closed ("in progress"). Anything else must read "No change", so the
+    // panel can never promise a close the app will refuse to make.
+    if (cuTargetStatusPill) {
+      if (data.willClose) {
+        safeText(cuTargetStatusPill, 'Closed');
+        safeClass(cuTargetStatusPill, 'cu-status-pill cu-status-pill-closed');
+        if (cuStatusArrow) cuStatusArrow.style.visibility = 'visible';
+      } else {
+        safeText(cuTargetStatusPill, 'No change');
+        safeClass(cuTargetStatusPill, 'cu-status-pill');
+        cuTargetStatusPill.style.opacity = '0.6';
+        if (cuStatusArrow) cuStatusArrow.style.visibility = 'hidden';
+      }
     }
 
     // --- 4. Account Manager Display ---
@@ -1200,13 +2208,14 @@ async function executeSyncClickUpAlone() {
 }
 
 if (modalSyncClickUpOnlyBtn) {
-  modalSyncClickUpOnlyBtn.addEventListener('click', executeSyncClickUpAlone);
+  busyClick(modalSyncClickUpOnlyBtn, 'Updating ClickUp...', executeSyncClickUpAlone);
 }
 
 if (refreshClickUpBtn) {
-  refreshClickUpBtn.addEventListener('click', () => {
+  // Icon-only button: the busy state is just the spinner replacing the glyph.
+  busyClick(refreshClickUpBtn, '', async () => {
     if (!currentPreviewSite) return;
-    loadClickUpTaskPreview({
+    await loadClickUpTaskPreview({
       timeTrackUrl: currentPreviewSite.timeTrackUrl,
       websiteUrl: currentPreviewSite.websiteUrl,
       accountManager: currentPreviewSite.accountManager,
@@ -1349,59 +2358,62 @@ if (amDirectoryTableBody) {
 }
 
 // --- Generate All Previews Flow ---
-generateAllBtn.addEventListener('click', async () => {
-  generateAllBtn.disabled = true;
-  generateAllBtn.textContent = 'Generating Previews...';
+//
+// Extracted so the Refresh button can rebuild the same way. Returns the server's
+// result; throws on failure. Callers own their own button state and toasts.
+async function runGenerateAll() {
+  // This tab is the author of the set about to be published, so its own
+  // "previews" broadcast must not clear the cache it is filling in below.
+  localGenerateEcho = Date.now() + 60_000;
+  const res = await fetch('/api/generate-all', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      month: currentOverview.selectedMonth.name,
+      account: selectedAccount,
+    }),
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    localGenerateEcho = 0;
+    throw new Error(err.error || 'Failed to generate previews');
+  }
+
+  const data = await res.json();
+
+  for (const p of data.previews) {
+    const existing = generatedPreviews.get(p.websiteUrl);
+    if (existing && existing.isCustomEdited) {
+      // preserve edited fields
+    } else {
+      p.isCustomEdited = false;
+      generatedPreviews.set(p.websiteUrl, p);
+    }
+  }
+
+  // Previews were rebuilt from the current sheet: same for the AM directory.
+  cachedAccountManagers = null;
+  updateActionButtons();
+  renderStats();
+  renderSitesTable();
+  return data;
+}
+
+busyClick(generateAllBtn, 'Generating Previews...', async () => {
+  if (blockIfReadOnly()) return;
 
   try {
-    const res = await fetch('/api/generate-all', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        month: currentOverview.selectedMonth.name,
-        account: selectedAccount,
-      }),
-    });
-
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Failed to generate previews');
-    }
-
-    const data = await res.json();
-
-    for (const p of data.previews) {
-      const existing = generatedPreviews.get(p.websiteUrl);
-      if (existing && existing.isCustomEdited) {
-        // preserve edited fields
-      } else {
-        p.isCustomEdited = false;
-        generatedPreviews.set(p.websiteUrl, p);
-      }
-    }
-
-    // Previews were rebuilt from the current sheet: same for the AM directory.
-    cachedAccountManagers = null;
-
+    const data = await runGenerateAll();
     let genMsg = `Generated ${data.generatedCount} email previews for review!`;
     if (data.missingSectionCount > 0) {
       genMsg += ` ⚠ ${data.missingSectionCount} report(s) have no section band — see the red "Missing Table" badge (rows were dropped).`;
     }
     showToast(genMsg, data.missingSectionCount > 0 ? 'error' : undefined);
-    updateActionButtons();
-    renderStats();
-    renderSitesTable();
   } catch (err) {
     console.error('Generate all error:', err);
+    localGenerateEcho = 0;
     showToast(`Error: ${err.message}`, 'error');
-  } finally {
-    generateAllBtn.disabled = false;
-    generateAllBtn.innerHTML = `
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
-      </svg>
-      1. Generate All Previews
-    `;
   }
 });
 
@@ -1414,7 +2426,7 @@ function openBatchModal(targetEmails, titleText) {
 
   batchModalTitle.textContent = titleText;
   batchCountConfirm.textContent = targetEmails.length;
-  batchMonthConfirm.textContent = currentOverview.selectedMonth.name;
+  batchMonthConfirm.textContent = monthLabelFor(currentOverview.selectedMonth.name);
 
   // Compute breakdown by account with smtp info
   const accountCounts = {};
@@ -1447,10 +2459,115 @@ function openBatchModal(targetEmails, titleText) {
   batchModal.classList.remove('hidden');
 
   batchModal._targetEmails = targetEmails;
+
+  // Every opening starts locked again, so an unlock from a previous batch can
+  // never carry over into this one.
+  resetBatchConfirmGate();
+}
+
+// --- Typed confirmation for the batch send ---
+//
+// The batch button starts DISABLED. It unlocks only when the operator types
+// SEND, or when Dry Run Mode is on (a dry run emails nobody, so it needs no
+// typing). This is what stops a single stray click from emailing every client.
+function updateBatchConfirmGate() {
+  const isDryRun = batchDryRunCheckbox ? batchDryRunCheckbox.checked : false;
+  const typedOk = batchConfirmInput
+    ? batchConfirmInput.value.trim().toUpperCase() === SEND_CONFIRM_WORD
+    : false;
+  if (confirmBatchSendBtn) confirmBatchSendBtn.disabled = !(typedOk || isDryRun);
+}
+
+function resetBatchConfirmGate() {
+  if (batchConfirmInput) batchConfirmInput.value = '';
+  updateBatchConfirmGate();
+}
+
+if (batchConfirmInput) {
+  batchConfirmInput.addEventListener('input', updateBatchConfirmGate);
+  batchConfirmInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && confirmBatchSendBtn && !confirmBatchSendBtn.disabled) {
+      e.preventDefault();
+      confirmBatchSendBtn.click();
+    }
+  });
+}
+
+// Unchecking Dry Run re-locks the button until SEND is typed.
+if (batchDryRunCheckbox) batchDryRunCheckbox.addEventListener('change', updateBatchConfirmGate);
+
+// --- Reusable typed confirmation dialog ---
+//
+// Used by the bulk buttons in the ClickUp panel (Send to ClickUp, Sync Selected,
+// Sync All) — every one of them can email a whole list of clients. It resolves
+// true ONLY when the operator has typed SEND and pressed the confirm button, and
+// it fails CLOSED: if the dialog is missing, the answer is "no".
+let typedConfirmResolve = null;
+
+function closeTypedConfirm(value) {
+  const resolve = typedConfirmResolve;
+  typedConfirmResolve = null;
+  if (typedConfirmModal) typedConfirmModal.classList.add('hidden');
+  if (typedConfirmInput) typedConfirmInput.value = '';
+  if (typedConfirmGoBtn) typedConfirmGoBtn.disabled = true;
+  if (resolve) resolve(value);
+}
+
+function updateTypedConfirmGate() {
+  if (typedConfirmGoBtn) {
+    typedConfirmGoBtn.disabled =
+      !typedConfirmInput || typedConfirmInput.value.trim().toUpperCase() !== SEND_CONFIRM_WORD;
+  }
+}
+
+function confirmTypedSend({ title, message, details = [], confirmLabel = 'Confirm & Send' }) {
+  if (!typedConfirmModal || !typedConfirmGoBtn) {
+    console.error('[confirm] typed confirmation dialog is unavailable — refusing to send');
+    return Promise.resolve(false);
+  }
+  // If a confirmation is already open, it is superseded (answered "no").
+  if (typedConfirmResolve) closeTypedConfirm(false);
+
+  if (typedConfirmTitle) typedConfirmTitle.textContent = title || 'Confirm send';
+  if (typedConfirmMessage) typedConfirmMessage.textContent = message || '';
+  if (typedConfirmList) {
+    typedConfirmList.innerHTML = (details || []).map((d) => `<li>${escapeHtml(d)}</li>`).join('');
+    typedConfirmList.style.display = details && details.length ? '' : 'none';
+  }
+  typedConfirmGoBtn.textContent = confirmLabel;
+  if (typedConfirmInput) typedConfirmInput.value = '';
+  typedConfirmGoBtn.disabled = true;
+  typedConfirmModal.classList.remove('hidden');
+  if (typedConfirmInput) typedConfirmInput.focus();
+
+  return new Promise((resolve) => {
+    typedConfirmResolve = resolve;
+  });
+}
+
+if (typedConfirmInput) typedConfirmInput.addEventListener('input', updateTypedConfirmGate);
+if (typedConfirmInput) {
+  typedConfirmInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && typedConfirmGoBtn && !typedConfirmGoBtn.disabled) {
+      e.preventDefault();
+      closeTypedConfirm(true);
+    } else if (e.key === 'Escape') {
+      closeTypedConfirm(false);
+    }
+  });
+}
+if (typedConfirmGoBtn) typedConfirmGoBtn.addEventListener('click', () => closeTypedConfirm(true));
+if (typedConfirmCancelBtn) typedConfirmCancelBtn.addEventListener('click', () => closeTypedConfirm(false));
+if (closeTypedConfirmBtn) closeTypedConfirmBtn.addEventListener('click', () => closeTypedConfirm(false));
+if (typedConfirmModal) {
+  typedConfirmModal.addEventListener('click', (e) => {
+    if (e.target === typedConfirmModal) closeTypedConfirm(false);
+  });
 }
 
 // Send All Ready / Unsent
 sendRemainingBtn.addEventListener('click', () => {
+  if (blockIfReadOnly()) return;
   const unsentReadyPreviews = [];
   currentOverview.sites.forEach((site) => {
     if (site.status === 'ready' && !isSiteSent(site.websiteUrl)) {
@@ -1467,7 +2584,8 @@ bannerSendBtn.addEventListener('click', () => {
 });
 
 // Send Selected
-sendSelectedBtn.addEventListener('click', async () => {
+busyClick(sendSelectedBtn, 'Preparing...', async () => {
+  if (blockIfReadOnly()) return;
   const selectedPreviews = [];
   for (const url of selectedSites) {
     let preview = generatedPreviews.get(url);
@@ -1490,11 +2608,18 @@ sendSelectedBtn.addEventListener('click', async () => {
 });
 
 // --- Execute Batch Send ---
-confirmBatchSendBtn.addEventListener('click', async () => {
+busyClick(confirmBatchSendBtn, 'Sending...', async () => {
+  if (blockIfReadOnly()) return;
   const isDryRun = batchDryRunCheckbox.checked;
   const emailsToSend = batchModal._targetEmails || [];
 
   if (emailsToSend.length === 0) return;
+
+  if (!acquireSendLock()) return;
+
+  // Send the latest approved revision, not this browser's cached copy: a
+  // colleague may have edited one of these reports after it was generated.
+  await hydratePreviewsFromShared(emailsToSend);
 
   batchConfirmView.classList.add('hidden');
   batchProgressView.classList.remove('hidden');
@@ -1506,6 +2631,7 @@ confirmBatchSendBtn.addEventListener('click', async () => {
 
   let successCount = 0;
   let failCount = 0;
+  let skippedCount = 0;
 
   for (let i = 0; i < emailsToSend.length; i++) {
     const item = emailsToSend[i];
@@ -1518,7 +2644,7 @@ confirmBatchSendBtn.addEventListener('click', async () => {
     const toRecipients = Array.isArray(item.contacts) ? item.contacts : [item.contacts];
 
     try {
-      await fetch('/api/send-single', {
+      const resp = await fetch('/api/send-single', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1527,10 +2653,40 @@ confirmBatchSendBtn.addEventListener('click', async () => {
           html: item.html,
           account: acct,
           dryRun: isDryRun,
+          // Carried explicitly: without these the shared board cannot key the
+          // per-site badge (recordSend ignores a site-less send) and the ClickUp
+          // lookup falls back to guessing the site from the subject line.
+          websiteUrl: item.websiteUrl,
+          timeTrackUrl: item.timeTrackUrl || item.clickupTimeTrackUrl,
+          accountManager: item.accountManager || item.am,
+          monthName: (currentOverview && currentOverview.selectedMonth && currentOverview.selectedMonth.name) || '',
         }),
       });
+      const payload = await resp.json().catch(() => ({}));
+
+      // The server refuses a second delivery of the same site+month. Report that
+      // honestly instead of counting it as a fresh send.
+      if (payload && payload.skipped) {
+        skippedCount++;
+        const skipItem = document.createElement('div');
+        skipItem.className = 'log-item log-fail';
+        skipItem.textContent = `⏭ [Skipped] [${acct}]: ${item.websiteUrl} — already sent this month (${payload.reason || 'duplicate'})`;
+        batchLogBox.appendChild(skipItem);
+        batchLogBox.scrollTop = batchLogBox.scrollHeight;
+        await new Promise((r) => setTimeout(r, 250));
+        continue;
+      }
 
       successCount++;
+      // Report what actually happened in ClickUp too - a green "sent" line must
+      // never hide a ClickUp task that stayed open.
+      const cu = payload && payload.clickup;
+      let cuNote = '';
+      if (cu && cu.success) cuNote = ` | ClickUp #${cu.taskId} closed`;
+      else if (cu && cu.dryRun) cuNote = ' | ClickUp dry-run';
+      else if (cu && cu.error) cuNote = ` | ClickUp NOT closed: ${cu.error}`;
+      else if (cu && cu.skipped) cuNote = ` | ClickUp skipped: ${cu.reason || 'not in progress'}`;
+
       recordDelivery({
         time: new Date().toLocaleTimeString(),
         account: acct,
@@ -1538,13 +2694,14 @@ confirmBatchSendBtn.addEventListener('click', async () => {
         to: toRecipients.join(', '),
         subject: item.subject,
         status: 'sent',
-        details: isDryRun ? `[${acct}] Dry-run preview generated` : `[${acct}] Sent via SMTP (${item.fromEmail || ''})`,
+        details:
+          (isDryRun ? `[${acct}] Dry-run preview generated` : `[${acct}] Sent via SMTP (${item.fromEmail || ''})`) + cuNote,
         isDryRun,
       });
 
       const logItem = document.createElement('div');
       logItem.className = 'log-item log-success';
-      logItem.textContent = `${isDryRun ? '📝 [Dry Run]' : '✅ [Sent]'} [${acct}]: ${item.websiteUrl} -> ${toRecipients.join(', ')}`;
+      logItem.textContent = `${isDryRun ? '📝 [Dry Run]' : '✅ [Sent]'} [${acct}]: ${item.websiteUrl} -> ${toRecipients.join(', ')}${cuNote}`;
       batchLogBox.appendChild(logItem);
     } catch (err) {
       failCount++;
@@ -1571,11 +2728,17 @@ confirmBatchSendBtn.addEventListener('click', async () => {
 
   cancelBatchBtn.disabled = false;
   cancelBatchBtn.textContent = 'Done';
-  batchProgressText.textContent = `Completed: ${successCount} successful, ${failCount} failed.`;
-  showToast(`Batch execution finished: ${successCount} processed.`);
+  batchProgressText.textContent = `Completed: ${successCount} sent, ${skippedCount} skipped (already sent), ${failCount} failed.`;
+  showToast(
+    `Batch finished: ${successCount} sent` +
+      (skippedCount ? `, ${skippedCount} skipped` : '') +
+      (failCount ? `, ${failCount} failed` : '') +
+      '.'
+  );
   updateActionButtons();
   renderStats();
   renderSitesTable();
+  releaseSendLock();
 });
 
 // --- Delivery Records Management ---
@@ -1657,6 +2820,9 @@ monthSelect.addEventListener('change', () => {
   batchStatusBanner.classList.add('hidden');
   updateActionButtons();
   loadOverview(selected, selectedAccount);
+  // The colleague on the viewer link works on the same sheet column, so the
+  // choice is published rather than kept to this browser.
+  publishSharedMonth(selected);
 });
 
 // --- Refresh Modal Elements ---
@@ -1664,6 +2830,9 @@ const refreshConfirmModal = document.getElementById('refreshConfirmModal');
 const confirmRefreshBtn = document.getElementById('confirmRefreshBtn');
 const cancelRefreshBtn = document.getElementById('cancelRefreshBtn');
 const refreshEditedCount = document.getElementById('refreshEditedCount');
+const refreshEditedNotice = document.getElementById('refreshEditedNotice');
+const refreshNoEditsNotice = document.getElementById('refreshNoEditsNotice');
+const refreshModalDesc = document.getElementById('refreshModalDesc');
 
 const REFRESH_BTN_DEFAULT_HTML = `
   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1868,22 +3037,38 @@ function reapplyInjection(freshHtml, injectedHtml, anchor) {
 
 /**
  * Core refresh logic.
- * keepEdits=true  → re-fetch fresh email HTML from Sheets for each customized
- *                   site, then re-inject the stored custom block at the same
- *                   position. Latest sheet data + your edits = merged result.
- * keepEdits=false → full reset: clear everything including custom edits
+ * 'keep'  → re-fetch fresh email HTML from Sheets for each customized site,
+ *           then re-inject the stored custom block at the same position.
+ *           Latest sheet data + your edits = merged result.
+ * 'reset' → full refresh: discard the custom edits — here and in the shared
+ *           store every other browser reads — then rebuild from the sheet.
+ * 'plain' → nothing is customized in this browser: just re-read the sheet.
  */
-async function doRefresh(keepEdits = false) {
+async function doRefresh(mode = 'keep') {
+  // Callers historically passed a boolean; both spellings work.
+  const keepEdits = mode === true || mode === 'keep';
+  const plain = mode === 'plain';
+
   if (refreshInProgress) return;
   refreshInProgress = true;
   try {
     refreshBtn.disabled = true;
     refreshBtn.innerHTML = REFRESH_BTN_LOADING_HTML;
 
+    // Close the dialog the moment the work starts. It used to stay open for the
+    // whole 10-45 s with nothing moving, which reads as "nothing happened"; the
+    // toolbar button now carries the spinner for the entire run.
+    if (refreshConfirmModal) refreshConfirmModal.classList.add('hidden');
+
     // Always invalidate the server-side Sheets cache so fresh data comes from Google
     await fetch('/api/cache/invalidate', { method: 'POST' }).catch(() => { });
 
-    if (keepEdits) {
+    if (plain) {
+      // Nothing here was customized, so there is nothing to protect and nothing
+      // to throw away. Refresh the sheet data and leave the previews untouched.
+      await loadOverview(monthSelect.value || null, selectedAccount);
+      showToast('Data refreshed from Google Sheets!', 'success');
+    } else if (keepEdits) {
       // Collect customized previews before clearing
       const customized = [];
       for (const [url, preview] of generatedPreviews.entries()) {
@@ -1942,6 +3127,25 @@ async function doRefresh(keepEdits = false) {
         }
       }
 
+      // The merged bodies are what this browser will send, so publish them too.
+      // Otherwise the colleague keeps seeing the pre-refresh edit, and the send
+      // path (which pulls the latest shared revision) would fetch that older
+      // copy back over the merge.
+      const merged = customized.map(({ url }) => generatedPreviews.get(url)).filter(Boolean);
+      if (merged.length) {
+        // Suppress the echo of this publish: on the same stream it looks like
+        // someone else regenerating, which would clear the merge just built.
+        localGenerateEcho = Date.now() + 30_000;
+        fetch('/api/mailer/previews', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            month: (currentOverview && currentOverview.selectedMonth && currentOverview.selectedMonth.name) || null,
+            previews: merged,
+          }),
+        }).catch(() => { });
+      }
+
       showToast(
         mergedCount > 0
           ? `Refreshed with latest sheet data. ${mergedCount} custom edit(s) re-applied.`
@@ -1949,13 +3153,41 @@ async function doRefresh(keepEdits = false) {
         'success'
       );
     } else {
-      // Full reset
+      // Full reset: discard the custom edits AND rebuild from the sheet, which is
+      // exactly what the dialog promises. Clearing this browser's cache alone was
+      // not enough — the shared store is what the "Edited" badge and the edited
+      // body are drawn from, so the edit simply reappeared here and for everyone
+      // else. Sent status is deliberately untouched: this discards report
+      // content, not the record of what has already gone out.
+      const month = (currentOverview && currentOverview.selectedMonth && currentOverview.selectedMonth.name)
+        || monthSelect.value || '';
+
+      await fetch('/api/mailer/previews/clear', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ month }),
+      }).catch(() => { });
+
       generatedPreviews.clear();
       selectedSites.clear();
       batchStatusBanner.classList.add('hidden');
       updateActionButtons();
       await loadOverview(monthSelect.value || null, selectedAccount);
-      showToast('Full refresh complete — all previews reset.', 'success');
+
+      let rebuilt = 0;
+      try {
+        const data = await runGenerateAll();
+        rebuilt = data.generatedCount || 0;
+      } catch (err) {
+        console.warn('[refresh] rebuild after reset failed:', err.message);
+      }
+
+      showToast(
+        rebuilt > 0
+          ? `Full refresh complete — ${rebuilt} previews rebuilt from the sheet, custom edits discarded.`
+          : 'Custom edits discarded. Press "Generate All Previews" to rebuild from the sheet.',
+        rebuilt > 0 ? 'success' : 'error'
+      );
     }
   } catch (err) {
     showToast(`Refresh failed: ${err.message}`, 'error');
@@ -1967,32 +3199,71 @@ async function doRefresh(keepEdits = false) {
   }
 }
 
-// --- Refresh Button click — show modal if edited previews exist ---
+// --- Refresh Button click --- always asks which kind of refresh ---
+
+/**
+ * How many reports carry custom edits, counting BOTH layers the way the
+ * "Edited" badge in the sites table does: this browser's own copy OR the shared
+ * store every dashboard reads.
+ *
+ * The shared half is what matters after a reload. Then the local cache is empty
+ * while the badge is still on screen, so a local-only count said "no edits",
+ * skipped the dialog and quietly ran the harmless re-read -- which is why
+ * pressing Refresh looked like it did nothing.
+ */
+function customEditedPreviewCount() {
+  const urls = new Set();
+  for (const [url, preview] of generatedPreviews.entries()) {
+    if (preview && preview.isCustomEdited) urls.add(sharedUrlKey(url));
+  }
+  const month = sharedMonthName();
+  const bucket = (month && sharedState.previews && sharedState.previews[month]) || {};
+  for (const [key, preview] of Object.entries(bucket)) {
+    if (preview && preview.isCustomEdited) urls.add(key);
+  }
+  return urls.size;
+}
+
+/** Open the refresh dialog. Called on every Refresh click, no exceptions. */
+function showRefreshDialog() {
+  // Older markup without the dialog: fall back to the safe, non-destructive read.
+  if (!refreshConfirmModal) {
+    doRefresh('plain');
+    return;
+  }
+
+  const edited = customEditedPreviewCount();
+  if (refreshEditedCount) refreshEditedCount.textContent = edited;
+  if (refreshEditedNotice) refreshEditedNotice.classList.toggle('hidden', edited === 0);
+  if (refreshNoEditsNotice) refreshNoEditsNotice.classList.toggle('hidden', edited > 0);
+  if (refreshModalDesc) {
+    refreshModalDesc.textContent = edited > 0
+      ? 'What would you like to do with your custom edits?'
+      : 'Both options re-read the latest data from Google Sheets.';
+  }
+
+  // Always start on the option that cannot throw work away.
+  const keepRadio = refreshConfirmModal.querySelector('input[value="keep"]');
+  if (keepRadio) keepRadio.checked = true;
+
+  refreshConfirmModal.classList.remove('hidden');
+  if (confirmRefreshBtn) confirmRefreshBtn.focus();
+}
+
 refreshBtn.addEventListener('click', () => {
+  // Refreshing re-reads Sheets and can discard previews: operator's job. The
+  // colleague's dashboard keeps itself current over the live stream instead.
+  if (READ_ONLY) return;
   // Block if a refresh is already running
   if (refreshInProgress) return;
-
-  const editedPreviews = [...generatedPreviews.values()].filter((p) => p.isCustomEdited);
-
-  if (editedPreviews.length > 0) {
-    // Show the choice modal
-    if (refreshEditedCount) refreshEditedCount.textContent = editedPreviews.length;
-    // Default to "keep" selection
-    const keepRadio = refreshConfirmModal.querySelector('input[value="keep"]');
-    if (keepRadio) keepRadio.checked = true;
-    refreshConfirmModal.classList.remove('hidden');
-  } else {
-    // No edits — just refresh immediately without asking
-    doRefresh(false);
-  }
+  showRefreshDialog();
 });
 
 // --- Confirm Refresh Modal handlers ---
 if (confirmRefreshBtn) {
   confirmRefreshBtn.addEventListener('click', () => {
     const selected = refreshConfirmModal.querySelector('input[name="refreshMode"]:checked');
-    const keepEdits = selected ? selected.value === 'keep' : true;
-    doRefresh(keepEdits);
+    doRefresh(selected && selected.value === 'reset' ? 'reset' : 'keep');
   });
 }
 
@@ -2010,7 +3281,10 @@ if (refreshConfirmModal) {
 }
 
 // --- Close Modals ---
-closeModalBtn.addEventListener('click', () => previewModal.classList.add('hidden'));
+closeModalBtn.addEventListener('click', () => {
+  disarmSingleSend();
+  previewModal.classList.add('hidden');
+});
 closeBatchModalBtn.addEventListener('click', () => batchModal.classList.add('hidden'));
 cancelBatchBtn.addEventListener('click', () => batchModal.classList.add('hidden'));
 
@@ -2131,7 +3405,7 @@ function renderConditionalNotes(notes) {
       `<span class="cond-sheet-badge">${escapeHtml(COND_SHEET_LABEL[a] || a)}</span>`).join(' ');
     const ids = g.notes.map((n) => n.id).join(',');
     return `<tr>
-      <td><code style="background:#f3f4f6; padding:2px 6px; border-radius:3px;">${escapeHtml(g.condition)}</code></td>
+      <td><code class="code-chip">${escapeHtml(g.condition)}</code></td>
       <td>${badges}${g.diverged
     ? '<div style="color:#b45309; font-size:11px; margin-top:4px;" title="These sheets have different messages for this condition. Edit to make them the same.">&#9888; messages differ</div>'
     : ''}</td>
@@ -2236,7 +3510,7 @@ if (condSheetsBothBtn) {
 }
 
 if (condNoteAddBtn) {
-  condNoteAddBtn.addEventListener('click', async () => {
+  busyClick(condNoteAddBtn, 'Saving...', async () => {
     const accounts = condSelectedSheets();
     const condition = condNoteConditionInput.value.trim();
     const message = condNoteMessageInput.value.trim();
@@ -2292,7 +3566,20 @@ if (condNoteAddBtn) {
 
 // Initial Load
 fetchAccounts();
-loadOverview();
+// The reporting month is shared, so ask the store for it before the first sheet
+// read rather than rendering one month and reloading into another a moment
+// later. If that fetch fails, adoptSharedMonth() still catches up once the
+// overview is on screen.
+fetch('/api/mailer/state', { cache: 'no-store' })
+  .then((res) => (res.ok ? res.json() : null))
+  .then((data) => {
+    if (data && data.activeMonth) sharedState = { ...sharedState, ...data };
+  })
+  .catch(() => {})
+  .finally(() => loadOverview(
+    sharedState.activeMonthChosen ? sharedState.activeMonth : null,
+    selectedAccount,
+  ));
 loadConditionalNotes();
 
 // ============================================================
@@ -2357,13 +3644,14 @@ cuBulkPreviewModal?.addEventListener('click', (e) => {
 });
 
 // --- Step 1: Load & Preview ClickUp ---
-cuLoadPreviewBtn?.addEventListener('click', async () => {
+busyClick(cuLoadPreviewBtn, 'Loading...', async () => {
   if (!currentOverview) {
     showToast('Data not loaded yet — please refresh first.', 'error');
     return;
   }
 
-  const monthName = monthSelect?.options[monthSelect.selectedIndex]?.text || '';
+  // The raw sheet header for the chosen month — option labels are display-only.
+  const monthName = monthSelect?.value || '';
   const doEmail   = globalSendMode !== 'clickup';
 
   // Gather ALL sites that have a task URL (not just unsent)
@@ -2389,7 +3677,7 @@ cuLoadPreviewBtn?.addEventListener('click', async () => {
   }
 
   // Fetch previews one by one (respects 5-min cache — no API flooding)
-  let ready = 0, warnings = 0, noTask = 0;
+  let ready = 0, warnings = 0, noTask = 0, skipped = 0;
   const rows = [];
 
   for (let i = 0; i < candidates.length; i++) {
@@ -2416,20 +3704,25 @@ cuLoadPreviewBtn?.addEventListener('click', async () => {
     const hasTask = Boolean(preview?.taskId);
     const isWarn  = preview?.statusBadge === 'warning';
     const isClosed = preview?.currentStatus?.toLowerCase() === 'closed';
+    // Only a task CURRENTLY "in progress" will be closed. Everything else is
+    // listed, labelled, and left unticked - never silently promised a close.
+    const willClose = preview?.willClose === true;
+    const willSkip = hasTask && !isClosed && !isWarn && !willClose;
 
     if (!hasTask)      noTask++;
     else if (isWarn)   warnings++;
+    else if (willSkip) skipped++;
     else               ready++;
 
-    cuBulkPreviewData.push({ site, preview, selected: hasTask && !isClosed });
-    rows.push({ site, preview, hasTask, isWarn, isClosed });
+    cuBulkPreviewData.push({ site, preview, selected: hasTask && !isClosed && !willSkip });
+    rows.push({ site, preview, hasTask, isWarn, isClosed, willSkip });
   }
 
   // Build table rows
   if (cuBulkPreviewTableBody) {
     cuBulkPreviewTableBody.innerHTML = rows.map((r, idx) => {
-      const { site, preview, hasTask, isWarn, isClosed } = r;
-      const isSelected = hasTask && !isClosed;
+      const { site, preview, hasTask, isWarn, isClosed, willSkip } = r;
+      const isSelected = hasTask && !isClosed && !willSkip;
       const amLabel = preview?.accountManager?.matchedUsers?.length > 0
         ? preview.accountManager.matchedUsers.map((u) => `@${u.id} (${escapeHtml(u.name)})`).join(', ')
         : escapeHtml(site.accountManager || '—');
@@ -2439,13 +3732,15 @@ cuLoadPreviewBtn?.addEventListener('click', async () => {
           ? '<span class="cu-badge cu-badge-closed" style="font-size:10px">Already Closed</span>'
           : isWarn
             ? `<span class="cu-badge cu-badge-pending" style="font-size:10px">⚠ ${escapeHtml(preview?.currentStatus || 'Warning')}</span>`
-            : `<span class="cu-badge cu-badge-ready" style="font-size:10px">${escapeHtml(preview?.currentStatus || 'active')}</span>`;
+            : willSkip
+              ? `<span class="cu-badge cu-badge-pending" style="font-size:10px">⏭ ${escapeHtml(preview?.currentStatus || 'not in progress')} — left alone</span>`
+              : `<span class="cu-badge cu-badge-ready" style="font-size:10px">${escapeHtml(preview?.currentStatus || 'active')}</span>`;
       const comment = preview?.commentText
         ? escapeHtml(preview.commentText).replace(/(@\d+)/g, '<mark class="cu-hl-mention">$1</mark>')
         : '<span style="color:var(--text-muted)">—</span>';
       return `
-        <tr data-cu-idx="${idx}" class="${!hasTask || isClosed ? 'row-muted' : ''}">
-          <td><input type="checkbox" class="cu-row-check" data-idx="${idx}" ${isSelected ? 'checked' : ''} ${!hasTask || isClosed ? 'disabled' : ''}></td>
+        <tr data-cu-idx="${idx}" class="${!hasTask || isClosed || willSkip ? 'row-muted' : ''}">
+          <td><input type="checkbox" class="cu-row-check" data-idx="${idx}" ${isSelected ? 'checked' : ''} ${!hasTask || isClosed || willSkip ? 'disabled' : ''}></td>
           <td style="font-size:12px;font-weight:600">${escapeHtml(site.websiteUrl)}</td>
           <td style="font-size:11px">${amLabel}</td>
           <td style="font-size:11px;font-family:var(--font-mono)">${preview?.taskId ? '#' + preview.taskId : '—'}</td>
@@ -2459,6 +3754,7 @@ cuLoadPreviewBtn?.addEventListener('click', async () => {
   if (cuBulkReadyCount)   { cuBulkReadyCount.textContent   = `${ready} Ready`;    cuBulkReadyCount.style.display   = ready   > 0 ? '' : 'none'; }
   if (cuBulkWarningCount) { cuBulkWarningCount.textContent = `${warnings} ⚠`;    cuBulkWarningCount.style.display = warnings > 0 ? '' : 'none'; }
   if (cuBulkNoTaskCount)  { cuBulkNoTaskCount.textContent  = `${noTask} No URL`; cuBulkNoTaskCount.style.display  = noTask  > 0 ? '' : 'none'; }
+  if (cuBulkSkippedCount) { cuBulkSkippedCount.textContent = `${skipped} Not In Progress`; cuBulkSkippedCount.style.display = skipped > 0 ? '' : 'none'; }
   if (cuBulkPreviewCount) cuBulkPreviewCount.textContent = `${candidates.length} sites`;
 
   // Switch loading → table
@@ -2528,13 +3824,15 @@ cuSendAllClickUpBtn?.addEventListener('click', () => {
 
 // --- Step 2: Send from modal ---
 cuBulkSendBtn?.addEventListener('click', async () => {
+  if (blockIfReadOnly()) return;
   const toSend = cuBulkPreviewData.filter((d) => d.selected && d.preview?.taskId);
   if (toSend.length === 0) {
     showToast('Nothing selected to send.', 'error');
     return;
   }
 
-  const monthName = monthSelect?.options[monthSelect.selectedIndex]?.text || '';
+  // The raw sheet header for the chosen month — option labels are display-only.
+  const monthName = monthSelect?.value || '';
   const doEmail   = globalSendMode !== 'clickup';
   const doClickUp = true; // always true here — this button is specifically for ClickUp
 
@@ -2548,6 +3846,21 @@ cuBulkSendBtn?.addEventListener('click', async () => {
       return;
     }
   }
+
+  // Typed confirmation BEFORE the send lock, so cancelling can never leave the
+  // lock held. (The lock used to be taken before the preview check above, whose
+  // early return never released it — wedging every later send until a reload.)
+  const confirmed = await confirmTypedSend({
+    title: `${doEmail ? 'Send to' : 'Post to'} ${toSend.length} site${toSend.length !== 1 ? 's' : ''}`,
+    message: doEmail
+      ? 'This emails each client and posts its ClickUp comment.'
+      : 'This posts a ClickUp comment for each site. No email is sent.',
+    details: toSend.map((d) => d.site.websiteUrl),
+    confirmLabel: doEmail ? 'Confirm & Send' : 'Confirm & Post',
+  });
+  if (!confirmed) return;
+
+  if (!acquireSendLock()) return;
 
   cuBulkSendBtn.disabled = true;
   if (cuBulkSendBtnLabel) cuBulkSendBtnLabel.textContent = 'Sending…';
@@ -2612,6 +3925,7 @@ cuBulkSendBtn?.addEventListener('click', async () => {
   updateActionButtons();
   renderStats();
   renderSitesTable();
+  releaseSendLock();
 });
 
 // --- Send Selected from bulk bar (quick path for checked rows) ---
@@ -2682,7 +3996,8 @@ cuModeBtns.forEach((btn) => {
 });
 
 // --- Sync Selected (ClickUp for checked rows) ---
-cuSyncSelectedBtn?.addEventListener('click', async () => {
+busyClick(cuSyncSelectedBtn, 'Sending...', async () => {
+  if (blockIfReadOnly()) return;
   if (selectedSites.size === 0) {
     showToast('No rows selected — tick some checkboxes first.', 'error');
     return;
@@ -2696,14 +4011,19 @@ cuSyncSelectedBtn?.addEventListener('click', async () => {
     return;
   }
 
-  const monthName = monthSelect?.options[monthSelect.selectedIndex]?.text || '';
+  // The raw sheet header for the chosen month — option labels are display-only.
+  const monthName = monthSelect?.value || '';
   const doEmail   = globalSendMode !== 'clickup';
   const doClickUp = globalSendMode !== 'email';
 
-  const confirmed = confirm(
-    `${doEmail && doClickUp ? 'Send emails + sync ClickUp' : doClickUp ? 'Sync ClickUp only (no email)' : 'Send emails only (no ClickUp)'} for ${withTask.length} selected site${withTask.length !== 1 ? 's' : ''} that have task URLs?\n\n` +
-    withTask.map((s) => `• ${s.websiteUrl}`).join('\n')
-  );
+  const confirmed = await confirmTypedSend({
+    title: `${doEmail ? 'Send emails to' : 'Sync ClickUp for'} ${withTask.length} selected site${withTask.length !== 1 ? 's' : ''}`,
+    message: doEmail && doClickUp ? 'Emails each client and closes its ClickUp task.'
+      : doClickUp ? 'Posts a ClickUp comment and closes the task. No email is sent.'
+      : 'Emails each client. ClickUp is left alone.',
+    details: withTask.map((s) => s.websiteUrl),
+    confirmLabel: doEmail ? 'Confirm & Send' : 'Confirm & Post',
+  });
   if (!confirmed) return;
 
   cuSyncSelectedBtn.disabled = true;
@@ -2760,13 +4080,15 @@ cuSyncSelectedBtn?.addEventListener('click', async () => {
 });
 
 // --- Sync All Ready (ClickUp for all unsent ready sites with task URL) ---
-cuSyncAllBtn?.addEventListener('click', async () => {
+busyClick(cuSyncAllBtn, 'Sending...', async () => {
+  if (blockIfReadOnly()) return;
   if (!currentOverview) {
     showToast('Data not loaded yet — please wait.', 'error');
     return;
   }
 
-  const monthName = monthSelect?.options[monthSelect.selectedIndex]?.text || '';
+  // The raw sheet header for the chosen month — option labels are display-only.
+  const monthName = monthSelect?.value || '';
   const doEmail   = globalSendMode !== 'clickup';
   const doClickUp = globalSendMode !== 'email';
 
@@ -2796,11 +4118,14 @@ cuSyncAllBtn?.addEventListener('click', async () => {
                     : doClickUp           ? 'Sync ClickUp only (no email)'
                                           : 'Send Emails only (no ClickUp)';
 
-  const confirmed = confirm(
-    `${modeLabel} for ${targets.length} ready site${targets.length !== 1 ? 's' : ''} with task URLs?\n\n` +
-    targets.slice(0, 8).map((s) => `• ${s.websiteUrl}`).join('\n') +
-    (targets.length > 8 ? `\n  …and ${targets.length - 8} more` : '')
-  );
+  const confirmed = await confirmTypedSend({
+    title: `${modeLabel} - ${targets.length} ready site${targets.length !== 1 ? 's' : ''}`,
+    message: doEmail && doClickUp ? 'Emails each client and closes its ClickUp task.'
+      : doClickUp ? 'Posts a ClickUp comment and closes the task. No email is sent.'
+      : 'Emails each client. ClickUp is left alone.',
+    details: targets.map((s) => s.websiteUrl),
+    confirmLabel: doEmail ? 'Confirm & Send' : 'Confirm & Post',
+  });
   if (!confirmed) return;
 
   // Inject a live progress indicator into the bulk bar's right side
@@ -2880,3 +4205,8 @@ const _origRenderStats = renderStats;
 // Patch renderStats to also update the ClickUp count
 // (We can't easily monkey-patch since it's a function declaration, but we call it explicitly)
 // Instead call updateCuBulkCount() in the load flow below.
+
+// Start the shared live view (state fetch + SSE). Deliberately last: every
+// helper it uses is defined above, and bootSharedView() must not run before
+// the DOM elements it reads exist.
+bootSharedView();

@@ -16,6 +16,7 @@ import {
 import { buildEmail, sendReportEmail } from './mailer.js';
 import { getConditionalNotes } from './db.js';
 import { completeClickUpMaintenanceTask } from './clickup.js';
+import { claimReportSend, confirmReportSend, releaseReportSend } from './sendGuard.js';
 
 
 const SEND = process.argv.includes('--send');
@@ -145,12 +146,42 @@ async function processAccount(acct) {
         break;
       }
 
-      await sendReportEmail({
-        to: contacts,
+      // Never deliver the same report twice, even across separate CLI runs.
+      // A dry run is a preview and is never recorded.
+      const emailClaim = SEND
+        ? claimReportSend({
+            channel: 'email',
+            account: acct.key,
+            websiteUrl,
+            monthName: reportMonth ? `${reportMonth.monthName} ${reportMonth.year}` : null,
+          })
+        : { ok: true, key: null };
+
+      if (!emailClaim.ok) {
+        console.log(`   skip (already sent this month): ${websiteUrl} [${emailClaim.reason}]`);
+        continue;
+      }
+
+      try {
+        await sendReportEmail({
+          to: contacts,
+          subject,
+          html,
+          dryRun: !SEND,
+          accountKey: acct.key,
+        });
+      } catch (sendErr) {
+        releaseReportSend(emailClaim.key);
+        throw sendErr;
+      }
+
+      confirmReportSend(emailClaim.key, {
+        channel: 'email',
+        account: acct.key,
+        websiteUrl,
+        month: reportMonth ? `${reportMonth.monthName} ${reportMonth.year}` : null,
         subject,
-        html,
-        dryRun: !SEND,
-        accountKey: acct.key,
+        to: contacts.join(', '),
       });
       console.log(`${SEND ? '✅ Sent' : '📝 Would send'} [${acct.key}]: ${websiteUrl} -> ${contacts.join(', ')} (tab: "${matchedTab}")`);
 

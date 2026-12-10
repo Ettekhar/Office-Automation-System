@@ -295,6 +295,28 @@ export function resolveMonthColumn(
         };
       }
     }
+
+    // Fallback: callers pass the normalized month ("October") while some sheets
+    // label the column with a year suffix ("October 26"). Match on the
+    // normalized month name so that column still resolves. Exact matches above
+    // keep taking precedence, so nothing else changes.
+    const wantLower =
+      normalizeMonthName(targetMonthName)?.monthLower ||
+      targetMonthName.trim().toLowerCase();
+    for (let i = headerRow.length - 1; i >= firstMonthCol; i--) {
+      const colName = (headerRow[i] || "").trim();
+      if (!colName) continue;
+      const normalized = normalizeMonthName(colName);
+      if (normalized && normalized.monthLower === wantLower) {
+        return {
+          columnIndex: i,
+          monthName: normalized.monthName,
+          monthLower: normalized.monthLower,
+          year: normalized.year,
+        };
+      }
+    }
+
     return null;
   }
 
@@ -315,6 +337,96 @@ export function resolveMonthColumn(
   return null;
 }
 
+
+// --- Month column labels ("September 26") ---------------------------------
+
+const MONTH_LABEL_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+];
+
+const MONTH_LABEL_ABBRS = MONTH_LABEL_NAMES.map((m) => m.slice(0, 3).toLowerCase());
+
+/**
+ * Month index (0-11) for a word that may be a full name, an abbreviation or a
+ * plain misspelling the sheets actually contain ("Augus", "octobor").
+ */
+function monthIndexFromWord(word) {
+  const s = String(word || '').trim().toLowerCase();
+  if (!s) return -1;
+  const full = MONTH_LABEL_NAMES.findIndex((m) => m.toLowerCase() === s);
+  if (full !== -1) return full;
+  if (s.length < 3) return -1;
+  const idx = MONTH_LABEL_ABBRS.indexOf(s.slice(0, 3));
+  if (idx === -1) return -1;
+  // Reject a longer word that only starts like a month's abbreviation, so a
+  // header such as "Marketing" is never read as March.
+  if (s.length > 3) {
+    const keep = Math.min(s.length, 4);
+    if (MONTH_LABEL_NAMES[idx].slice(0, keep).toLowerCase() !== s.slice(0, keep)) return -1;
+  }
+  return idx;
+}
+
+/** Year of the month column that follows `prev` in the same master tab. */
+function nextMonthYear(prev, monthIndex) {
+  if (!prev) return null;
+  if (monthIndex === prev.monthIndex) return prev.year;
+  if (monthIndex === prev.monthIndex + 1) return prev.year;
+  if (prev.monthIndex === 11 && monthIndex === 0) return prev.year + 1;
+  return monthIndex > prev.monthIndex ? prev.year : prev.year + 1;
+}
+
+/**
+ * Display options for one master tab's month columns, in sheet order.
+ *
+ * A month column is appended every month, so its position is chronological and
+ * carries the year even when the header does not spell one out ("September",
+ * "Jun", "August"). The trailing number in a header is ambiguous — "February24"
+ * is a year, "August 12" is the day that column was added — so a 2-digit number
+ * is only read as a year when it agrees with the year the sequence implies.
+ *
+ * Returns [{ name, label }]: `name` is the raw header (the key used everywhere
+ * else) and `label` is the human name, e.g. "September 26".
+ */
+export function buildMonthOptions(headerRow = [], firstMonthCol = 0, options = {}) {
+  const currentYear = Number(options.currentYear) || new Date().getFullYear();
+  const out = [];
+  let prev = null;
+
+  for (let i = Math.max(0, firstMonthCol | 0); i < headerRow.length; i++) {
+    const raw = String(headerRow[i] || '').trim();
+    if (!raw) continue;
+
+    const match = raw.match(/^([A-Za-z]+)\.?\s*-?\s*(\d{1,4})?$/);
+    if (!match) continue;
+    const monthIndex = monthIndexFromWord(match[1]);
+    if (monthIndex === -1) continue;
+
+    const digits = match[2] || '';
+    const inferred = nextMonthYear(prev, monthIndex);
+    let year;
+
+    if (digits.length === 4) {
+      year = Number(digits);
+    } else if (digits.length === 2) {
+      const asYear = 2000 + Number(digits);
+      // Trust the number only when it fits the month sequence; otherwise it is
+      // a day ("July 16" sits between June 24 and August 12).
+      year = inferred == null || Math.abs(asYear - inferred) <= 1 ? asYear : inferred;
+    } else {
+      year = inferred == null ? currentYear : inferred;
+    }
+
+    prev = { monthIndex, year };
+    out.push({
+      name: raw,
+      label: `${MONTH_LABEL_NAMES[monthIndex]} ${String(year % 100).padStart(2, '0')}`,
+    });
+  }
+
+  return out;
+}
 
 export function isActive(statusCell) {
   return String(statusCell ?? "")

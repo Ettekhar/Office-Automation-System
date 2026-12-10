@@ -42,6 +42,7 @@ import { rowsToHtmlTable, resolveConditionalNotes } from './reportUtils.js';
 import { buildEmail, sendReportEmail } from './mailer.js';
 import { completeClickUpMaintenanceTask } from './clickup.js';
 import { getConditionalNotes } from './db.js';
+import { claimReportSend, confirmReportSend, releaseReportSend } from './sendGuard.js';
 import { pathToFileURL } from 'url';
 
 // ESM imports are hoisted, so the config check has to live in a function that
@@ -160,12 +161,42 @@ export async function runJob(job) {
     }
 
     // 3. The send. Untouched.
-    const info = await sendReportEmail({
-      to: job.recipients,
+    //    Behind the same never-twice latch the dashboard uses: a job claimed
+    //    twice (or a dashboard send that already covered this site/month) must
+    //    not produce a second email.
+    const emailClaim = claimReportSend({
+      channel: 'email',
+      account: job.account,
+      websiteUrl: job.websiteUrl,
+      monthName: job.month ? `${job.month} ${job.year}` : null,
+    });
+    if (!emailClaim.ok) {
+      record.status = 'skipped';
+      record.skipReason = `already delivered (${emailClaim.reason})`;
+      return record;
+    }
+
+    let info;
+    try {
+      info = await sendReportEmail({
+        to: job.recipients,
+        subject,
+        html,
+        dryRun: false,
+        accountKey: job.account,
+      });
+    } catch (sendErr) {
+      releaseReportSend(emailClaim.key);
+      throw sendErr;
+    }
+
+    confirmReportSend(emailClaim.key, {
+      channel: 'email',
+      account: job.account,
+      websiteUrl: job.websiteUrl,
+      month: job.month ? `${job.month} ${job.year}` : null,
       subject,
-      html,
-      dryRun: false,
-      accountKey: job.account,
+      to: Array.isArray(job.recipients) ? job.recipients.join(', ') : String(job.recipients || ''),
     });
     record.status = 'sent';
     record.messageId = info && (info.messageId || info.messageID) ? (info.messageId || info.messageID) : null;

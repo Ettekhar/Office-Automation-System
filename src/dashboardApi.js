@@ -6,6 +6,7 @@ import {
   detectColumns,
   findMatchingTab,
   resolveMonthColumn,
+  buildMonthOptions,
   isActive,
   isMarkedDone,
   isValidWebsiteUrl,
@@ -17,6 +18,7 @@ import {
 import { buildEmail, sendReportEmail } from './mailer.js';
 import { getConditionalNotes, getSites } from './db.js';
 import { completeClickUpMaintenanceTask } from './clickup.js';
+import { claimReportSend, confirmReportSend, releaseReportSend } from './sendGuard.js';
 
 /**
  * Distinct Account Manager strings currently present in the master tab's AM
@@ -67,6 +69,28 @@ async function getAccountOverviewData(acct, requestedMonth = null) {
     const val = (headerRow[i] || '').trim();
     if (val && !availableMonths.includes(val)) {
       availableMonths.push(val);
+    }
+  }
+
+  // Human labels for those columns ("September 26"). The raw header stays the
+  // value used everywhere else — this tab really does hold two September
+  // columns and they are a year apart — so the label is presentation only.
+  // Anything the label builder cannot read falls back to its own header.
+  // A header name can be reused by two columns a year apart ("July" in 2025 and
+  // again in 2026). The dropdown carries one value per header, and that value
+  // resolves to the RIGHT-MOST match, so the option has to wear the label of the
+  // column it actually loads — and sit where that column sits, not where the
+  // older namesake was. Keeping the last occurrence does exactly that.
+  const optionByName = new Map();
+  for (const opt of buildMonthOptions(headerRow, cols.FIRST_MONTH_COL)) {
+    if (optionByName.has(opt.name)) optionByName.delete(opt.name);
+    optionByName.set(opt.name, { name: opt.name, label: opt.label, account: acct.key });
+  }
+  const availableMonthOptions = [...optionByName.values()];
+  for (const name of availableMonths) {
+    if (!optionByName.has(name)) {
+      optionByName.set(name, { name, label: name, account: acct.key });
+      availableMonthOptions.push({ name, label: name, account: acct.key });
     }
   }
 
@@ -204,6 +228,7 @@ async function getAccountOverviewData(acct, requestedMonth = null) {
     accountName: acct.name,
     masterTabName: acct.masterTabName,
     availableMonths,
+    availableMonthOptions,
     // The detected layout of this master tab: field indexes, hand-added columns
     // (`extraColumns`) and month columns. Any new column is visible here.
     columns: {
@@ -227,7 +252,15 @@ async function getAccountOverviewData(acct, requestedMonth = null) {
       monthColumns: (cols.MONTHS || []).map((m) => ({ label: m.label, index: m.index })),
     },
     selectedMonth: {
-      name: reportMonth.monthName,
+      // The RAW header, not the normalized month name: this master tab holds
+      // both "September" and "September 26" (a year apart), and every caller
+      // that keys state or fetches a month must keep the two apart.
+      // `displayName` is the human spelling for emails and comments.
+      name: (headerRow[monthCol] || '').trim() || reportMonth.monthName,
+      displayName: reportMonth.monthName,
+      label:
+        (availableMonthOptions.find((o) => o.name === (headerRow[monthCol] || '').trim()) || {}).label ||
+        reportMonth.monthName,
       lower: reportMonth.monthLower,
       year: reportMonth.year,
       columnIndex: monthCol,
@@ -293,6 +326,20 @@ export async function getOverviewData(requestedMonth = null, accountKey = 'all')
     }
   }
 
+  const availableMonthOptions = [];
+  for (const res of validResults) {
+    for (const opt of res.availableMonthOptions || []) {
+      if (!availableMonthOptions.some((o) => o.name === opt.name)) {
+        availableMonthOptions.push(opt);
+      }
+    }
+  }
+  for (const name of availableMonths) {
+    if (!availableMonthOptions.some((o) => o.name === name)) {
+      availableMonthOptions.push({ name, label: name });
+    }
+  }
+
   const selectedMonth = validResults[0].selectedMonth;
   const sites = [];
   const stats = {
@@ -324,6 +371,7 @@ export async function getOverviewData(requestedMonth = null, accountKey = 'all')
     accounts: accountsMeta,
     accountBreakdowns,
     availableMonths,
+    availableMonthOptions,
     selectedMonth,
     stats,
     sites,
@@ -472,7 +520,7 @@ export async function generateAllPreviews(requestedMonth = null, accountKey = 'a
       const { subject, html } = buildEmail({
         websiteUrl: site.websiteUrl,
         reportMonth: {
-          monthName: overview.selectedMonth.name,
+          monthName: overview.selectedMonth.displayName || overview.selectedMonth.name,
           monthLower: overview.selectedMonth.lower,
           year: overview.selectedMonth.year,
         },
@@ -559,12 +607,72 @@ export async function sendSingleEmail({
     throw new Error('Email HTML body is required.');
   }
 
-  const result = await sendReportEmail({
-    to: Array.isArray(to) ? to : [to],
+  // --- Never send the same report twice -----------------------------------
+  // Batch callers only pass to/subject/html, so the site and the month are
+  // recovered from the subject line the preview itself generated:
+  //   "Website Maintenance Report for nhghotels.com (October 2026)"
+  // The claim happens BEFORE the SMTP call and is synchronous, so a double
+  // click, two different send buttons, or two browser tabs can only win once.
+  let reportSite = websiteUrl;
+  if (!reportSite && subject) {
+    const siteMatch = subject.match(/Website Maintenance Report for ([^\s(]+)/i);
+    if (siteMatch) reportSite = siteMatch[1];
+  }
+  let reportMonth = monthName;
+  if (!reportMonth && subject) {
+    const monthMatch = subject.match(/\(([^)]+)\)\s*$/);
+    if (monthMatch) reportMonth = monthMatch[1];
+  }
+
+  let emailClaim = { ok: true, key: null };
+  if (!dryRun && reportSite && reportMonth) {
+    emailClaim = claimReportSend({
+      channel: 'email',
+      account: accountKey,
+      websiteUrl: reportSite,
+      monthName: reportMonth,
+    });
+    if (!emailClaim.ok) {
+      console.warn(
+        `[send-guard] Refused duplicate email for ${reportSite} (${reportMonth}): ${emailClaim.reason}`
+      );
+      return {
+        success: false,
+        skipped: true,
+        duplicate: true,
+        reason: emailClaim.reason,
+        websiteUrl: reportSite,
+        month: reportMonth,
+        account: accountKey,
+        to: Array.isArray(to) ? to : [to],
+        subject,
+        clickup: null,
+      };
+    }
+  }
+
+  let result;
+  try {
+    result = await sendReportEmail({
+      to: Array.isArray(to) ? to : [to],
+      subject,
+      html,
+      dryRun,
+      accountKey,
+    });
+  } catch (err) {
+    // Delivery failed: hand the claim back so a genuine retry is still allowed.
+    releaseReportSend(emailClaim.key);
+    throw err;
+  }
+
+  confirmReportSend(emailClaim.key, {
+    channel: 'email',
+    account: accountKey,
+    websiteUrl: reportSite,
+    month: reportMonth,
     subject,
-    html,
-    dryRun,
-    accountKey,
+    to: Array.isArray(to) ? to.join(', ') : String(to),
   });
 
   // Optional ClickUp task completion and AM mention notification
@@ -598,13 +706,52 @@ export async function sendSingleEmail({
           const mMatch = subject.match(/\(([^)]+)\)$/);
           if (mMatch) detectedMonth = mMatch[1];
         }
-        clickupResult = await completeClickUpMaintenanceTask({
-          timeTrackUrl: targetTimeTrack,
-          websiteUrl: targetSiteUrl || 'website',
-          accountManager: targetAm,
-          monthName: detectedMonth,
-          dryRun,
-        });
+
+        // ClickUp posts get their own latch, so the legit "email first, then
+        // finish ClickUp" flow still works while a repeated comment/close-out
+        // for the same site+month is refused.
+        const cuKeySite = targetSiteUrl || 'website';
+        let cuClaim = { ok: true, key: null };
+        if (!dryRun) {
+          cuClaim = claimReportSend({
+            channel: 'clickup',
+            account: accountKey,
+            websiteUrl: cuKeySite,
+            monthName: detectedMonth,
+          });
+        }
+
+        if (!cuClaim.ok) {
+          console.warn(
+            `[send-guard] Refused duplicate ClickUp post for ${cuKeySite} (${detectedMonth}): ${cuClaim.reason}`
+          );
+          clickupResult = { skipped: true, reason: cuClaim.reason };
+        } else {
+          try {
+            clickupResult = await completeClickUpMaintenanceTask({
+              timeTrackUrl: targetTimeTrack,
+              websiteUrl: cuKeySite,
+              accountManager: targetAm,
+              monthName: detectedMonth,
+              dryRun,
+            });
+            if (clickupResult && clickupResult.closed === false) {
+              // Nothing was closed, so nothing was delivered: hand the latch
+              // back rather than recording a close-up that never happened.
+              releaseReportSend(cuClaim.key);
+            } else {
+              confirmReportSend(cuClaim.key, {
+                channel: 'clickup',
+                account: accountKey,
+                websiteUrl: cuKeySite,
+                month: detectedMonth,
+              });
+            }
+          } catch (cuErr) {
+            releaseReportSend(cuClaim.key);
+            throw cuErr;
+          }
+        }
       }
     } catch (cuErr) {
       console.warn('[ClickUp] Auto-close task notice:', cuErr.message);
@@ -617,6 +764,11 @@ export async function sendSingleEmail({
     to: Array.isArray(to) ? to : [to],
     subject,
     account: accountKey,
+    // Reported back so callers can key the shared per-site board and logs even
+    // when they only passed to/subject/html (the batch path did exactly that,
+    // which is why a batch send showed no badge and no activity for anyone).
+    websiteUrl: reportSite || websiteUrl || '',
+    month: reportMonth || monthName || '',
     dryRun,
     result,
     clickup: clickupResult,
