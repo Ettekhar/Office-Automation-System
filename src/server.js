@@ -437,18 +437,35 @@ async function startCloudflareTunnel(port = DEFAULT_PORT) {
   if (!fs.existsSync(cfDir)) fs.mkdirSync(cfDir, { recursive: true });
   const cfBin = path.join(cfDir, 'cloudflared.exe');
 
-  if (!fs.existsSync(cfBin)) {
-    const CF_URL = 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe';
-    console.log('[tunnel] Downloading cloudflared...');
+  // Validate an existing binary before trusting it. A truncated download keeps a
+  // valid "MZ" header but a short body, which Windows rejects at spawn time with
+  // EFTYPE ("not a valid application"). Only skip the download when the file is
+  // large enough AND starts with the PE "MZ" magic.
+  const CF_URL = 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe';
+  const CF_MIN_BYTES = 20 * 1024 * 1024; // real binary is ~53 MB; far smaller = partial
+  const isValidCloudflared = (bin) => {
+    try {
+      const st = fs.statSync(bin);
+      if (!st.isFile() || st.size < CF_MIN_BYTES) return false;
+      const fd = fs.openSync(bin, 'r');
+      const head = Buffer.alloc(2);
+      fs.readSync(fd, head, 0, 2, 0);
+      fs.closeSync(fd);
+      return head[0] === 0x4d && head[1] === 0x5a; // "MZ"
+    } catch { return false; }
+  };
+  const downloadCloudflared = async () => {
+    const tmpBin = `${cfBin}.download`;
     await new Promise((resolve, reject) => {
-      const file = fs.createWriteStream(cfBin);
-      const download = (url, redirects = 5) => {
+      const file = fs.createWriteStream(tmpBin);
+      const download = (url, redirects = 10) => {
         if (redirects <= 0) { reject(new Error('Too many redirects')); return; }
         const req = https.get(url, { headers: { 'User-Agent': 'Mozilla/5.0 MaintenanceMailer' } }, (response) => {
           if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
             download(response.headers.location, redirects - 1);
             return;
           }
+          if (response.statusCode !== 200) { reject(new Error(`HTTP ${response.statusCode}`)); return; }
           response.pipe(file);
           file.on('finish', () => file.close(resolve));
         });
@@ -456,7 +473,26 @@ async function startCloudflareTunnel(port = DEFAULT_PORT) {
       };
       download(CF_URL);
     });
-    console.log('[tunnel] cloudflared downloaded');
+    if (!isValidCloudflared(tmpBin)) throw new Error('downloaded cloudflared failed integrity check');
+    fs.renameSync(tmpBin, cfBin);
+  };
+
+  if (!isValidCloudflared(cfBin)) {
+    if (fs.existsSync(cfBin)) console.warn('[tunnel] Existing cloudflared.exe is incomplete/corrupt - re-downloading...');
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        console.log(`[tunnel] Downloading cloudflared... (attempt ${attempt}/3)`);
+        await downloadCloudflared();
+        lastErr = null;
+        break;
+      } catch (e) {
+        lastErr = e;
+        try { fs.rmSync(`${cfBin}.download`, { force: true }); } catch {}
+      }
+    }
+    if (lastErr) throw new Error(`could not download a valid cloudflared: ${lastErr.message}`);
+    console.log('[tunnel] cloudflared downloaded and verified');
   }
 
   const proc = spawn(cfBin, ['tunnel', '--url', `http://localhost:${port}`, '--no-autoupdate'], {
@@ -1035,6 +1071,14 @@ const server = http.createServer(async (req, res) => {
             masterTabName: String(dbCreds.vars[`${account}_MASTER_TAB_NAME`] || process.env[`${account}_MASTER_TAB_NAME`] || 'Website List').trim(),
           }));
 
+          // Mirror just these two keys to the cloud so the 10-minute Cloud Sync
+          // pull cannot revert the save (the "changed the sheet ID but it kept
+          // using the old one" bug).
+          try {
+            const { pushKeysToCloud } = await import('./cloudSync.js');
+            pushKeysToCloud(['mailer-credentials', 'sheet-credentials']).catch(() => {});
+          } catch {}
+
           sendJson(res, 200, {
             ok: true,
             inDatabase: true,
@@ -1276,8 +1320,9 @@ const server = http.createServer(async (req, res) => {
             const stored = db.dbRead('active-tunnel');
             if (stored && stored.active && stored.url && !/\/\/api\./i.test(stored.url)) {
               const ageMs = Date.now() - new Date(stored.updatedAt).getTime();
-              // Valid if updated within last 1 hour
-              if (ageMs < 60 * 60 * 1000) {
+              // Valid if updated within the last hour AND actually reachable, so
+              // a dead quick-tunnel link is never shown as "Tunnel is live".
+              if (ageMs < 60 * 60 * 1000 && await tunnelUrlIsLive(stored.url)) {
                 activeUrl = stored.url;
                 lastUpdated = stored.updatedAt;
               }
@@ -4905,6 +4950,43 @@ const server = http.createServer(async (req, res) => {
             console.log(`[sheet-credentials] Spreadsheet ID changed for "${id}" — cache cleared for both old and new IDs`);
           }
 
+          // KEEP THE MAILER IN SYNC. Editing the CW/RM maintenance sheet in the
+          // Sheet Manager used to leave mailer-credentials.vars + process.env on
+          // the OLD id, so the change only took effect after a server restart (or
+          // was reverted by Cloud Sync). Mirror it live, and push it to the cloud.
+          try {
+            const key = String(updated?.key || '').toUpperCase();
+            const credId = String(updated?.id || id).toLowerCase();
+            const acct = (key === 'CW_MAINTENANCE' || credId === 'cw-maintenance') ? 'CW'
+              : (key === 'RM_MAINTENANCE' || credId === 'rm-maintenance') ? 'RM'
+              : null;
+            if (acct) {
+              const dbCreds = db.dbRead('mailer-credentials') || { vars: {} };
+              dbCreds.vars = dbCreds.vars || {};
+              if (updated.spreadsheetId) { dbCreds.vars[`${acct}_SPREADSHEET_ID`] = updated.spreadsheetId; process.env[`${acct}_SPREADSHEET_ID`] = updated.spreadsheetId; }
+              if (updated.tabName) { dbCreds.vars[`${acct}_MASTER_TAB_NAME`] = updated.tabName; process.env[`${acct}_MASTER_TAB_NAME`] = updated.tabName; }
+              dbCreds.updatedAt = new Date().toISOString();
+              db.dbWrite('mailer-credentials', dbCreds);
+              // Keep local .env so a restart retains it
+              try {
+                const envPath = path.resolve(__dirname, '../.env');
+                if (fs.existsSync(envPath)) {
+                  const map = new Map();
+                  for (const line of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+                    const eq = line.indexOf('=');
+                    if (eq > 0 && !line.trim().startsWith('#')) map.set(line.slice(0, eq).trim(), line.slice(eq + 1));
+                  }
+                  if (updated.spreadsheetId) map.set(`${acct}_SPREADSHEET_ID`, updated.spreadsheetId);
+                  if (updated.tabName) map.set(`${acct}_MASTER_TAB_NAME`, updated.tabName);
+                  fs.writeFileSync(envPath, [...map.entries()].map(([k, v]) => `${k}=${v}`).join('\n') + '\n', 'utf8');
+                }
+              } catch {}
+              try { const { resetSheetsClient } = await import('./sheets.js'); resetSheetsClient(); } catch {}
+              try { const { pushKeysToCloud } = await import('./cloudSync.js'); pushKeysToCloud(['mailer-credentials', 'sheet-credentials']).catch(() => {}); } catch {}
+              console.log(`[sheet-credentials] ${acct} aligned to mailer settings (${updated.spreadsheetId || 'n/a'}) and pushed to cloud`);
+            }
+          } catch (e) { console.warn('[sheet-credentials] mailer align failed:', e.message); }
+
           return ok({ success: true, credential: updated });
         } catch (e) { return err(400, e.message); }
       }
@@ -5518,6 +5600,23 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 500, { error: err.message });
   }
 });
+
+// Liveness probe for a stored tunnel URL, cached briefly so the dashboard's
+// polling cannot hammer a dead host. Keeps a stale quick-tunnel link from being
+// shown as "Tunnel is live".
+const _tunnelLiveCache = new Map();
+async function tunnelUrlIsLive(url) {
+  const now = Date.now();
+  const c = _tunnelLiveCache.get(url);
+  if (c && now - c.at < 45_000) return c.ok;
+  let ok = false;
+  try {
+    const res = await fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(3500) });
+    ok = res.status < 500;
+  } catch { ok = false; }
+  _tunnelLiveCache.set(url, { at: now, ok });
+  return ok;
+}
 
 function startServer(port, maxTries = 5) {
   server.listen(port, () => {

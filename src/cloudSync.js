@@ -408,6 +408,35 @@ export async function pushSettingsToCloud(options = {}) {
 }
 
 /**
+ * Push ONLY the named keys up to the cloud. Unlike pushSettingsToCloud() this
+ * does not send users/assistant-config, so a local settings save cannot clobber
+ * unrelated cloud state. It exists so a CW/RM sheet-ID or SMTP change is mirrored
+ * to KV immediately and the 10-minute Cloud Sync pull cannot revert it.
+ */
+export async function pushKeysToCloud(keys = []) {
+  const { url, token } = getCloudConfig();
+  const data = {};
+  for (const k of keys) {
+    try { const v = db.dbRead(k); if (v !== null && v !== undefined) data[k] = v; } catch {}
+  }
+  if (!Object.keys(data).length) return { ok: false, error: 'nothing to push' };
+  try {
+    const res = await fetch(`${url}/api/cloud-sync/push`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ ok: true, data }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return { ok: true, pushed: Object.keys(data), cloudUrl: url };
+  } catch (err) {
+    return { ok: false, error: err.message, cloudUrl: url };
+  }
+}
+
+/**
  * Start periodic background sync on local PC.
  */
 let _schedulerInterval = null;
