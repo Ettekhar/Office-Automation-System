@@ -832,6 +832,7 @@ const server = http.createServer(async (req, res) => {
             'RM_SMTP_HOST','RM_SMTP_PORT','RM_SMTP_SECURE',
             'RM_SMTP_USER','RM_SMTP_PASS','RM_FROM_EMAIL','RM_FROM_NAME','RM_BCC_EMAIL',
             'MAX_EMAILS_PER_RUN',
+            'DASHBOARD_WORKER_URL','DASHBOARD_ADMIN_TOKEN','CLOUDFLARE_WORKER_TOKEN','ADMIN_TOKEN',
           ];
           const credObj = {};
 
