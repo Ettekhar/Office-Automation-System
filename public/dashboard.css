@@ -2605,6 +2605,30 @@ input:checked + .slider:before {
 }
 .shared-viewers:empty { display: none; }
 
+/* Live SMTP App-Password health (CW / RM) in the shared bar. */
+.shared-health {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: var(--bg-tertiary);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.shared-health::before {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #64748b; /* unknown */
+}
+.shared-health.ok::before { background: var(--accent-success, #10b981); box-shadow: 0 0 0 3px rgba(16,185,129,0.15); }
+.shared-health.bad { background: rgba(239,68,68,0.15); color: #fca5a5; }
+.shared-health.bad::before { background: var(--accent-danger, #ef4444); }
+
 .shared-operator-label {
   font-size: 11px;
   font-weight: 600;

@@ -44,7 +44,7 @@ let lastStaleWarn = '';
 // serves the new script, but the page never asks for it again. That makes a
 // shipped fix look like it did nothing — the bug is gone from the file and still
 // on screen. checkForNewBuild() spots the mismatch and reloads on its own.
-const APP_BUILD = 'build-2026-12-13-live-edit-5';
+const APP_BUILD = 'build-2026-12-13-app-pw-status-6';
 let buildCheckedAt = 0;
 let buildReloading = false;
 
@@ -485,6 +485,40 @@ function renderSharedBar() {
   if (feed && !feed.classList.contains('hidden')) renderSharedFeed();
 }
 
+// Live SMTP App-Password health for the sending accounts (CW / RM), shown next
+// to the shared-view status. Uses /api/mailer/health — a non-sending login check.
+let smtpHealthState = null;
+async function refreshSmtpHealth() {
+  const badge = document.getElementById('smtpHealthBadge');
+  if (!badge) return;
+  try {
+    const res = await fetch('/api/mailer/health', { cache: 'no-store' });
+    const data = await res.json();
+    smtpHealthState = data;
+    renderSmtpHealthBadge();
+  } catch {
+    badge.className = 'shared-health';
+    badge.textContent = 'App password: ?';
+    badge.title = 'Could not reach the SMTP health check.';
+  }
+}
+function renderSmtpHealthBadge() {
+  const badge = document.getElementById('smtpHealthBadge');
+  if (!badge || !smtpHealthState) return;
+  const entries = Object.entries(smtpHealthState.accounts || {});
+  const bad = entries.filter(([, a]) => !a || a.ok !== true);
+  if (smtpHealthState.ok && !bad.length) {
+    badge.className = 'shared-health ok';
+    badge.textContent = 'App password: live';
+    badge.title = entries.map(([k, a]) => `${k}: ${a.user || ''} — login OK`).join('\n');
+  } else {
+    badge.className = 'shared-health bad';
+    badge.textContent = 'App password: invalid';
+    badge.title = bad.map(([k, a]) => `${k}: ${(a && a.error) || 'login failed'}`).join('\n')
+      || 'An SMTP App Password was rejected.';
+  }
+}
+
 function scheduleSharedRender() {
   clearTimeout(sharedRenderTimer);
   sharedRenderTimer = setTimeout(() => {
@@ -744,6 +778,8 @@ function bootSharedView() {
 
   refreshSharedState();
   connectSharedEvents();
+  refreshSmtpHealth();
+  setInterval(refreshSmtpHealth, 60_000);
 
   // EventSource reconnects by itself; this only rescues a permanently CLOSED
   // stream (e.g. the server was down when the tab opened).
@@ -769,7 +805,7 @@ function bootSharedView() {
 
   // Coming back to the tab (focus / page show / visibility) refreshes instantly
   // instead of waiting for the next tick.
-  const refreshOnReturn = () => { if (!document.hidden) refreshSharedState(); };
+  const refreshOnReturn = () => { if (!document.hidden) { refreshSharedState(); refreshSmtpHealth(); } };
   document.addEventListener('visibilitychange', refreshOnReturn);
   window.addEventListener('focus', refreshOnReturn);
   window.addEventListener('pageshow', refreshOnReturn);
