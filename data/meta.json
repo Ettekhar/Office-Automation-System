@@ -148,18 +148,154 @@
       "at": "2026-12-10T12:12:51.718Z",
       "downSince": "2026-12-10T12:06:53.558Z",
       "downMs": 358160
+    },
+    {
+      "type": "down",
+      "siteId": "18dd0f1c-8bb4-4d24-88bc-9fb67e054c46",
+      "url": "https://diamondconferencecenter.com/",
+      "account": "CW",
+      "at": "2026-12-11T15:22:35.736Z",
+      "statusCode": null,
+      "error": "Timeout"
+    },
+    {
+      "type": "down",
+      "siteId": "d7c3f779-8d7c-4ebb-acbc-604721634693",
+      "url": "alpha3hotels.com",
+      "account": "CW",
+      "at": "2026-12-11T15:22:35.806Z",
+      "statusCode": null,
+      "error": "Timeout"
+    },
+    {
+      "type": "down",
+      "siteId": "32e674bc-534d-44e4-b4a5-886ebd3ee097",
+      "url": "atlantichotelsgroup.com",
+      "account": "CW",
+      "at": "2026-12-11T15:22:35.972Z",
+      "statusCode": null,
+      "error": "Timeout"
+    },
+    {
+      "type": "down",
+      "siteId": "a57275d6-0149-4f6a-86f6-5e7ab69093b0",
+      "url": "https://valleyofthemoonpartners.com/",
+      "account": "CW",
+      "at": "2026-12-11T15:22:37.843Z",
+      "statusCode": null,
+      "error": "Timeout"
+    },
+    {
+      "type": "down",
+      "siteId": "772b58c0-394b-4367-a15e-ae7668307220",
+      "url": "https://cogwheelanalytics.com/",
+      "account": "CW",
+      "at": "2026-12-11T15:22:39.469Z",
+      "statusCode": null,
+      "error": "Timeout"
+    },
+    {
+      "type": "down",
+      "siteId": "c83d8c25-7b82-4069-be4f-863608f250fb",
+      "url": "https://hqdallasrooftop.com/",
+      "account": "CW",
+      "at": "2026-12-11T15:22:43.302Z",
+      "statusCode": null,
+      "error": "Timeout"
+    },
+    {
+      "type": "down",
+      "siteId": "2e0b85fc-b24f-4923-aade-17fc9f0121fb",
+      "url": "https://joecaincafe.com/",
+      "account": "CW",
+      "at": "2026-12-11T15:22:44.378Z",
+      "statusCode": null,
+      "error": "Timeout"
+    },
+    {
+      "type": "down",
+      "siteId": "0294f1f1-31bc-4c4c-a4d0-95830a69c0ff",
+      "url": "razibmarketing.com",
+      "account": "RM",
+      "at": "2026-12-11T15:22:53.450Z",
+      "statusCode": null,
+      "error": "Timeout"
+    },
+    {
+      "type": "up",
+      "siteId": "18dd0f1c-8bb4-4d24-88bc-9fb67e054c46",
+      "url": "https://diamondconferencecenter.com/",
+      "at": "2026-12-11T15:28:33.461Z",
+      "downSince": "2026-12-11T15:22:35.736Z",
+      "downMs": 357725
+    },
+    {
+      "type": "up",
+      "siteId": "772b58c0-394b-4367-a15e-ae7668307220",
+      "url": "https://cogwheelanalytics.com/",
+      "at": "2026-12-11T15:28:33.467Z",
+      "downSince": "2026-12-11T15:22:39.469Z",
+      "downMs": 353998
+    },
+    {
+      "type": "up",
+      "siteId": "32e674bc-534d-44e4-b4a5-886ebd3ee097",
+      "url": "atlantichotelsgroup.com",
+      "at": "2026-12-11T15:28:33.465Z",
+      "downSince": "2026-12-11T15:22:35.972Z",
+      "downMs": 357493
+    },
+    {
+      "type": "up",
+      "siteId": "c83d8c25-7b82-4069-be4f-863608f250fb",
+      "url": "https://hqdallasrooftop.com/",
+      "at": "2026-12-11T15:28:33.467Z",
+      "downSince": "2026-12-11T15:22:43.302Z",
+      "downMs": 350165
+    },
+    {
+      "type": "up",
+      "siteId": "2e0b85fc-b24f-4923-aade-17fc9f0121fb",
+      "url": "https://joecaincafe.com/",
+      "at": "2026-12-11T15:28:33.468Z",
+      "downSince": "2026-12-11T15:22:44.378Z",
+      "downMs": 349090
+    },
+    {
+      "type": "up",
+      "siteId": "d7c3f779-8d7c-4ebb-acbc-604721634693",
+      "url": "alpha3hotels.com",
+      "at": "2026-12-11T15:28:33.462Z",
+      "downSince": "2026-12-11T15:22:35.806Z",
+      "downMs": 357656
+    },
+    {
+      "type": "up",
+      "siteId": "a57275d6-0149-4f6a-86f6-5e7ab69093b0",
+      "url": "https://valleyofthemoonpartners.com/",
+      "at": "2026-12-11T15:28:33.466Z",
+      "downSince": "2026-12-11T15:22:37.843Z",
+      "downMs": 355623
+    },
+    {
+      "type": "up",
+      "siteId": "0294f1f1-31bc-4c4c-a4d0-95830a69c0ff",
+      "url": "razibmarketing.com",
+      "at": "2026-12-11T15:28:33.469Z",
+      "downSince": "2026-12-11T15:22:53.450Z",
+      "downMs": 340019
     }
   ],
   "uptimeMeta": {
-    "lastSweepAt": "2026-12-10T22:50:27.192Z",
-    "lastSweepMs": 14061,
+    "lastSweepAt": "2026-12-13T08:33:00.777Z",
+    "lastSweepMs": 14035,
     "lastSweepSource": "local",
     "lastSweepChecked": 97,
     "lastSweepOnline": 95,
     "lastSweepOffline": 2,
     "lastSweepUnknown": 0,
     "lastSweepSkippedInfra": 0,
-    "sweepCount": 158,
-    "lastTransitionAt": "2026-12-10T12:13:05.737Z"
+    "sweepCount": 580,
+    "lastTransitionAt": "2026-12-11T15:28:47.491Z"
   }
 }

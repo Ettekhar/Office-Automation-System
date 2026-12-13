@@ -44,7 +44,7 @@ let lastStaleWarn = '';
 // serves the new script, but the page never asks for it again. That makes a
 // shipped fix look like it did nothing — the bug is gone from the file and still
 // on screen. checkForNewBuild() spots the mismatch and reloads on its own.
-const APP_BUILD = 'build-2026-11-11-month-labels-3';
+const APP_BUILD = 'build-2026-12-13-live-sync-4';
 let buildCheckedAt = 0;
 let buildReloading = false;
 
@@ -497,11 +497,18 @@ function scheduleSharedRefresh() {
   sharedRefreshTimer = setTimeout(refreshSharedState, 250);
 }
 
+let _sharedRefreshing = false;
 async function refreshSharedState() {
+  if (_sharedRefreshing) return;
+  _sharedRefreshing = true;
   try {
     const res = await fetch('/api/mailer/state', { cache: 'no-store' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
+    const prevSeq = sharedState.seq;
+    // Only re-render the (heavy) table when something actually changed, so the
+    // faster poll below does not flicker or reset scroll on every tick.
+    const seqChanged = data.seq === undefined || data.seq !== prevSeq;
     sharedState = {
       ...sharedState,
       ...data,
@@ -514,7 +521,7 @@ async function refreshSharedState() {
       sharedConnection = 'live';
     }
     renderSharedBar();
-    if (currentOverview) {
+    if (currentOverview && seqChanged) {
       renderSitesTable();
       renderStats();
     }
@@ -531,6 +538,8 @@ async function refreshSharedState() {
     console.warn('[shared] state load failed:', err.message);
     if (sharedConnection === 'live') sharedConnection = 'reconnecting';
     renderSharedBar();
+  } finally {
+    _sharedRefreshing = false;
   }
 }
 
@@ -639,6 +648,11 @@ function connectSharedEvents() {
   es.onerror = () => {
     sharedConnection = es.readyState === EventSource.CLOSED ? 'offline' : 'reconnecting';
     renderSharedBar();
+    // EventSource auto-reconnects on transient errors; this rescues a fully
+    // CLOSED stream (e.g. a proxy dropped it) in seconds, not a minute.
+    if (es.readyState === EventSource.CLOSED) {
+      setTimeout(() => { if (sharedES === es) connectSharedEvents(); }, 4_000);
+    }
   };
 }
 
@@ -731,19 +745,30 @@ function bootSharedView() {
   // stream (e.g. the server was down when the tab opened).
   setInterval(() => {
     if (sharedES && sharedES.readyState === EventSource.CLOSED) connectSharedEvents();
-  }, 60_000);
+  }, 15_000);
 
-  // The stream is the fast path, but a tunnel can drop it without ever firing
-  // 'close' — a buffering proxy is enough. This poll is the guarantee: even
-  // with a dead stream the viewer sees new previews, sends and resets within
-  // seconds, and the report they open is the current one.
+  // The SSE stream is the fast path, but a tunnel/buffering proxy can silently
+  // hold or drop it. This poll is the guarantee of freshness: short enough that
+  // the other person's edit lands within a few seconds even with a dead stream.
+  // Table re-renders are gated on a seq change, so polling this often is cheap.
   setInterval(() => {
     if (document.hidden) return;
     refreshSharedState();
-  }, 15_000);
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) refreshSharedState();
-  });
+  }, 5_000);
+
+  // While a report editor is open, follow the shared copy even faster so a
+  // colleague's edit appears in the open modal without closing and reopening it.
+  setInterval(() => {
+    if (document.hidden || !currentPreviewSite) return;
+    refreshSharedState();
+  }, 3_000);
+
+  // Coming back to the tab (focus / page show / visibility) refreshes instantly
+  // instead of waiting for the next tick.
+  const refreshOnReturn = () => { if (!document.hidden) refreshSharedState(); };
+  document.addEventListener('visibilitychange', refreshOnReturn);
+  window.addEventListener('focus', refreshOnReturn);
+  window.addEventListener('pageshow', refreshOnReturn);
 
   // Keeps "updated just now / 2m ago" honest between refreshes.
   setInterval(renderSharedBar, 5_000);

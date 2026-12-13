@@ -290,7 +290,7 @@ export function addClient(res, { name, viewer } = {}) {
       for (const c of clients.values()) {
         try { c.res.write(': ping\n\n'); } catch { clients.delete(c.id); }
       }
-    }, 25_000);
+    }, 15_000);
     if (typeof heartbeat.unref === 'function') heartbeat.unref();
   }
 
