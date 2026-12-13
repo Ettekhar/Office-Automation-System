@@ -44,7 +44,7 @@ let lastStaleWarn = '';
 // serves the new script, but the page never asks for it again. That makes a
 // shipped fix look like it did nothing — the bug is gone from the file and still
 // on screen. checkForNewBuild() spots the mismatch and reloads on its own.
-const APP_BUILD = 'build-2026-12-13-app-pw-status-6';
+const APP_BUILD = 'build-2026-12-13-app-pw-status-7';
 let buildCheckedAt = 0;
 let buildReloading = false;
 
@@ -510,12 +510,13 @@ function renderSmtpHealthBadge() {
   if (smtpHealthState.ok && !bad.length) {
     badge.className = 'shared-health ok';
     badge.textContent = 'App password: live';
-    badge.title = entries.map(([k, a]) => `${k}: ${a.user || ''} — login OK`).join('\n');
+    badge.title = entries.map(([k, a]) => `${k}: ${a.user || ''} — login OK`).join('\n')
+      + '\n\nClick to open Mailer Settings.';
   } else {
     badge.className = 'shared-health bad';
     badge.textContent = 'App password: invalid';
-    badge.title = bad.map(([k, a]) => `${k}: ${(a && a.error) || 'login failed'}`).join('\n')
-      || 'An SMTP App Password was rejected.';
+    badge.title = (bad.map(([k, a]) => `${k}: ${(a && a.error) || 'login failed'}`).join('\n')
+      || 'An SMTP App Password was rejected.') + '\n\nClick to open Mailer Settings and paste a new one.';
   }
 }
 
@@ -780,6 +781,13 @@ function bootSharedView() {
   connectSharedEvents();
   refreshSmtpHealth();
   setInterval(refreshSmtpHealth, 60_000);
+  // Clicking the App-password badge opens Mailer Settings in the dashboard, where
+  // the SMTP App Password can be replaced.
+  const smtpBadge = document.getElementById('smtpHealthBadge');
+  if (smtpBadge) smtpBadge.addEventListener('click', () => {
+    window.open('/master', '_blank', 'noopener');
+    showToast('Opened the dashboard — go to Administration → Mailer Settings to update the SMTP App Password.');
+  });
 
   // EventSource reconnects by itself; this only rescues a permanently CLOSED
   // stream (e.g. the server was down when the tab opened).
