@@ -581,6 +581,14 @@ async function startCloudflareTunnel(port = DEFAULT_PORT) {
   }
 
   proc.on('exit', () => {
+    // If a newer tunnel already replaced this process (the watchdog recreates
+    // the tunnel), this old process's exit MUST NOT clear the registration: it
+    // used to null the cloud record AFTER the new URL had been registered,
+    // leaving the dashboard advertising no tunnel at all.
+    if (global._tunnelProc !== proc) {
+      console.log('[tunnel] Old tunnel closed (superseded by a newer one)');
+      return;
+    }
     global._tunnelUrl = null;
     global._tunnelProc = null;
     console.log('[tunnel] Tunnel closed');
