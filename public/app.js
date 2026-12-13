@@ -44,7 +44,7 @@ let lastStaleWarn = '';
 // serves the new script, but the page never asks for it again. That makes a
 // shipped fix look like it did nothing — the bug is gone from the file and still
 // on screen. checkForNewBuild() spots the mismatch and reloads on its own.
-const APP_BUILD = 'build-2026-12-13-live-sync-4';
+const APP_BUILD = 'build-2026-12-13-live-edit-5';
 let buildCheckedAt = 0;
 let buildReloading = false;
 
@@ -256,14 +256,18 @@ function previewEditorIsDirty() {
   if (!currentPreviewSite) return false;
   const toText = (v) => (Array.isArray(v) ? v.join(', ') : (v || '')).trim();
   const htmlNow = ((rawHtmlTextarea && rawHtmlTextarea.value) || '').trim();
+  const visualNow = (typeof visualEdited !== 'undefined' && visualEdited) ? (getVisualHtml() || '').trim() : '';
   return toText(editToInput && editToInput.value) !== toText(currentPreviewSite.contacts)
     || ((editSubjectInput && editSubjectInput.value) || '').trim() !== (currentPreviewSite.subject || '').trim()
-    || (htmlNow !== '' && htmlNow !== (currentPreviewSite.html || '').trim());
+    || (htmlNow !== '' && htmlNow !== (currentPreviewSite.html || '').trim())
+    || (visualNow !== '' && visualNow !== (currentPreviewSite.html || '').trim());
 }
 
 /** Paint a preview object into the already-open modal, without reopening it. */
 function applyPreviewToModal(preview) {
   currentPreviewSite = preview;
+  // A fresh revision is being applied, so any pending live edit is superseded.
+  if (typeof visualEdited !== 'undefined') visualEdited = false;
   if (editSubjectInput) editSubjectInput.value = preview.subject || '';
   if (editToInput) editToInput.value = Array.isArray(preview.contacts) ? preview.contacts.join(', ') : (preview.contacts || '');
   if (rawHtmlTextarea) rawHtmlTextarea.value = preview.html || '';
@@ -1659,7 +1663,13 @@ function switchEditorTab(tab) {
     if (rawHtmlTextarea.value) {
       previewIframe.srcdoc = rawHtmlTextarea.value;
     }
+    if (visualEditOn) bindVisualEditing();
   } else {
+    // Carry any live (visual) edits into the code view so both stay in sync.
+    if (visualEditOn || visualEdited) {
+      const h = getVisualHtml();
+      if (h) rawHtmlTextarea.value = h;
+    }
     tabVisualPreview.classList.remove('active');
     tabHtmlEditor.classList.add('active');
     previewFrameContainer.classList.add('hidden');
@@ -1677,13 +1687,73 @@ applyHtmlBtn.addEventListener('click', () => {
   switchEditorTab('visual');
 });
 
+// --- Live (visual) editing on the preview iframe -----------------------------
+// The Visual tab used to be read-only, so the only way to change the body was
+// to edit raw HTML. "Live Edit" flips the preview iframe into edit mode so the
+// operator (or the colleague) can click into the rendered email and type
+// directly; the change is captured back to HTML and saved with the report.
+let visualEditOn = false;
+let visualEdited = false;
+const visualEditToggle = document.getElementById('visualEditToggle');
+
+function iframeDoc() {
+  try { return previewIframe.contentDocument || previewIframe.contentWindow.document; } catch { return null; }
+}
+function getVisualHtml() {
+  const doc = iframeDoc();
+  if (!doc || !doc.documentElement) return '';
+  const dt = doc.doctype ? `<!DOCTYPE ${doc.doctype.name}>\n` : '';
+  return dt + doc.documentElement.outerHTML;
+}
+function enableIframeEditing(on) {
+  const doc = iframeDoc();
+  if (!doc) return;
+  try {
+    doc.designMode = on ? 'on' : 'off';
+    if (doc.documentElement) doc.documentElement.style.outline = 'none';
+  } catch {}
+}
+function markVisualEdited() {
+  visualEdited = true;
+  if (modalEditedTag) modalEditedTag.classList.remove('hidden');
+  const h = getVisualHtml();
+  if (h) rawHtmlTextarea.value = h;
+}
+function bindVisualEditing() {
+  const doc = iframeDoc();
+  if (!doc) return;
+  enableIframeEditing(true);
+  if (!doc.__mailerEditBound) {
+    doc.__mailerEditBound = true;
+    doc.addEventListener('input', markVisualEdited);
+    doc.addEventListener('keyup', markVisualEdited);
+  }
+}
+function setVisualEdit(on) {
+  visualEditOn = Boolean(on);
+  if (visualEditToggle) visualEditToggle.classList.toggle('active', visualEditOn);
+  if (visualEditOn) {
+    switchEditorTab('visual');
+    bindVisualEditing();
+    showToast('Live editing ON — click into the email and type. Use "Save Custom Changes" to keep it.');
+  } else {
+    enableIframeEditing(false);
+    showToast('Live editing OFF.');
+  }
+}
+if (visualEditToggle) visualEditToggle.addEventListener('click', () => setVisualEdit(!visualEditOn));
+previewIframe.addEventListener('load', () => { if (visualEditOn) bindVisualEditing(); });
+
 // --- Save Custom Changes to In-Memory Preview ---
 modalSaveCustomBtn.addEventListener('click', () => {
   if (!currentPreviewSite) return;
 
   const toRecipients = editToInput.value.split(',').map((e) => e.trim()).filter(Boolean);
   const subject = editSubjectInput.value.trim();
-  const html = rawHtmlTextarea.value.trim() || currentPreviewSite.html;
+  // Prefer a live (visual) edit made directly on the preview.
+  const html = ((visualEditOn || visualEdited) ? getVisualHtml() : '').trim()
+    || rawHtmlTextarea.value.trim() || currentPreviewSite.html;
+  visualEdited = false;
 
   // Extract what was added/changed vs the original sheet HTML so we can
   // re-apply it automatically after a refresh (smart merge).
@@ -1770,7 +1840,9 @@ modalSendSingleBtn.addEventListener('click', () => {
 
   const toRecipients = editToInput.value.split(',').map((e) => e.trim()).filter(Boolean);
   const subject = editSubjectInput.value.trim();
-  const html = rawHtmlTextarea.value.trim() || currentPreviewSite.html;
+  // Prefer a live (visual) edit made directly on the preview.
+  const html = ((visualEditOn || visualEdited) ? getVisualHtml() : '').trim()
+    || rawHtmlTextarea.value.trim() || currentPreviewSite.html;
   // Use selected From account (may differ from original site account)
   const acct = (editFromSelect ? editFromSelect.value : null) || currentPreviewSite.account || 'CW';
   const fromAcctConfig = allAccountConfigs.find((a) => a.key === acct);

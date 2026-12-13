@@ -287,15 +287,15 @@
     }
   ],
   "uptimeMeta": {
-    "lastSweepAt": "2026-12-13T08:33:00.777Z",
-    "lastSweepMs": 14035,
+    "lastSweepAt": "2026-12-13T08:42:00.804Z",
+    "lastSweepMs": 14034,
     "lastSweepSource": "local",
     "lastSweepChecked": 97,
     "lastSweepOnline": 95,
     "lastSweepOffline": 2,
     "lastSweepUnknown": 0,
     "lastSweepSkippedInfra": 0,
-    "sweepCount": 580,
+    "sweepCount": 583,
     "lastTransitionAt": "2026-12-11T15:28:47.491Z"
   }
 }
