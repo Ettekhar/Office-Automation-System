@@ -1322,22 +1322,23 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (pathname === '/api/tunnel/status' && method === 'GET') {
-        let activeUrl = global._tunnelUrl || null;
+        // Consider the in-process URL first, then the stored one — but PROBE the
+        // candidate either way, so a dead quick-tunnel link (e.g. the local
+        // server stopped) is never reported as "Tunnel is live". The probe is
+        // cached briefly so the dashboard's polling cannot hammer a dead host.
+        let candidate = global._tunnelUrl || null;
         let lastUpdated = null;
-        if (!activeUrl) {
+        if (!candidate) {
           try {
             const stored = db.dbRead('active-tunnel');
             if (stored && stored.active && stored.url && !/\/\/api\./i.test(stored.url)) {
               const ageMs = Date.now() - new Date(stored.updatedAt).getTime();
-              // Valid if updated within the last hour AND actually reachable, so
-              // a dead quick-tunnel link is never shown as "Tunnel is live".
-              if (ageMs < 60 * 60 * 1000 && await tunnelUrlIsLive(stored.url)) {
-                activeUrl = stored.url;
-                lastUpdated = stored.updatedAt;
-              }
+              if (ageMs < 60 * 60 * 1000) { candidate = stored.url; lastUpdated = stored.updatedAt; }
             }
           } catch {}
         }
+        let activeUrl = null;
+        if (candidate && await tunnelUrlIsLive(candidate)) activeUrl = candidate;
         sendJson(res, 200, { running: !!activeUrl, url: activeUrl, lastUpdated });
         return;
       }
