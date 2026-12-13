@@ -1214,6 +1214,17 @@ const server = http.createServer(async (req, res) => {
           return;
         }
 
+        // A tunnel may already be starting (the server auto-starts one at boot).
+        // Wait for it rather than spawning a SECOND cloudflared, which would leave
+        // two quick tunnels and a reported URL that differs from the registered one.
+        if (global._tunnelProc && !global._tunnelUrl) {
+          for (let i = 0; i < 60 && !global._tunnelUrl; i++) await new Promise((r) => setTimeout(r, 1000));
+          if (global._tunnelUrl) {
+            sendJson(res, 200, { ok: true, url: global._tunnelUrl, alreadyRunning: true });
+            return;
+          }
+        }
+
         try {
           const urlFound = await startCloudflareTunnel(DEFAULT_PORT);
           if (!urlFound) {
