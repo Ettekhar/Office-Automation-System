@@ -24,6 +24,10 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 
 const DEFAULT_CLOUD_URL = 'https://officeos-dashboard.taion16240.workers.dev';
 
+// Signature (JSON of the data keys) of the last bundle we applied. Lets the
+// mailer poll the cloud often without re-writing every file each tick.
+let _lastCloudSig = null;
+
 const SYNC_KEYS = [
   'sheet-credentials',
   'custom-sheets',
@@ -139,8 +143,24 @@ export function applySettingsBundle(bundle) {
     serviceAccountUpdated: false,
     usersUpdated: 0,
     assistantUpdated: false,
+    maintenanceSheetChanged: false,
     keysApplied: [],
   };
+
+  // Snapshot the CW/RM maintenance sheet ids so we can tell whether this bundle
+  // actually moved them, and drop cached clients/reads if it did.
+  const _oldMaintIds = (() => {
+    const out = {};
+    try {
+      const s = db.dbRead('sheet-credentials');
+      if (Array.isArray(s)) {
+        for (const c of s) {
+          if (c && (c.key === 'CW_MAINTENANCE' || c.key === 'RM_MAINTENANCE')) out[c.key] = c.spreadsheetId;
+        }
+      }
+    } catch {}
+    return out;
+  })();
 
   // 1. Sheet Credentials & Custom Sheets & Schema
   if (Array.isArray(data['sheet-credentials'])) {
@@ -294,6 +314,33 @@ export function applySettingsBundle(bundle) {
     }
   }
 
+  // If a pulled bundle moved the CW/RM maintenance sheet, reset the Sheets client
+  // and drop cached reads for both the old and new ids so the change takes effect
+  // immediately — no restart needed.
+  try {
+    const s = db.dbRead('sheet-credentials');
+    const changed = [];
+    if (Array.isArray(s)) {
+      for (const c of s) {
+        if (!c || (c.key !== 'CW_MAINTENANCE' && c.key !== 'RM_MAINTENANCE')) continue;
+        const before = _oldMaintIds[c.key];
+        if (before && c.spreadsheetId && before !== c.spreadsheetId) changed.push([before, c.spreadsheetId]);
+      }
+    }
+    if (changed.length) {
+      import('./sheets.js').then((m) => { try { if (typeof m.resetSheetsClient === 'function') m.resetSheetsClient(); } catch {} }).catch(() => {});
+      import('./sheetsCache.js').then((m) => {
+        for (const [from, to] of changed) {
+          try { m.invalidateCacheForSpreadsheet(from); m.invalidateCacheForSpreadsheet(to); } catch {}
+        }
+      }).catch(() => {});
+      stats.maintenanceSheetChanged = true;
+      console.log(`[cloud-sync] CW/RM sheet id change applied live: ${changed.map(([f, t]) => `${f} -> ${t}`).join(', ')}`);
+    }
+  } catch (e) {
+    console.warn('[cloud-sync] maintenance-sheet cache reset failed:', e.message);
+  }
+
   return stats;
 }
 
@@ -331,6 +378,22 @@ export async function pullSettingsFromCloud(options = {}) {
     if (!payload.ok || !payload.data) {
       throw new Error(payload.error || 'Invalid response from cloud sync endpoint');
     }
+
+    // Skip the whole apply pass when the cloud bundle is identical to the last
+    // one we applied. The export is large (sheet-schema, service account), so
+    // this lets the mailer poll often without re-writing every file each tick —
+    // only a real change is applied, and it is applied live (no restart).
+    const sig = JSON.stringify(payload.data || {});
+    if (sig === _lastCloudSig) {
+      return {
+        ok: true,
+        unchanged: true,
+        syncedAt: new Date().toISOString(),
+        cloudUrl: url,
+        stats: { skipped: true },
+      };
+    }
+    _lastCloudSig = sig;
 
     const stats = applySettingsBundle(payload);
     const result = {

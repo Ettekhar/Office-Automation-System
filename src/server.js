@@ -5657,7 +5657,7 @@ function startServer(port, maxTries = 5) {
       // Auto-pull cloud settings (sheets, mailer credentials, assistant config) on startup
       import('./cloudSync.js').then(({ pullSettingsFromCloud, startCloudSyncScheduler }) => {
         pullSettingsFromCloud().catch(() => {});
-        startCloudSyncScheduler(10 * 60 * 1000); // sync every 10 minutes in background
+        startCloudSyncScheduler(60 * 1000); // poll cloud settings every minute (apply-only on change)
       }).catch((e) => {
         console.warn('[cloud-sync] Boot sync init warning:', e.message);
       });
