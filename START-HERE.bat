@@ -1,4 +1,5 @@
 @echo off
+cd /d "%~dp0"
 title Maintenance Mailer — Local Server
 color 0A
 
@@ -15,7 +16,7 @@ if errorlevel 1 (
     echo [ERROR] Node.js is NOT installed on this PC.
     echo.
     echo  Please download and install Node.js from:
-    echo  https://nodejs.org/en/download  (LTS version)
+    echo  https://nodejs.org/en/download  ^(LTS version^)
     echo.
     echo  After installing, run this file again.
     pause
